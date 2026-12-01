@@ -7,7 +7,7 @@ New Features
 ~~~~~~~~~~~~
 - **Julia builder (experimental).** The new :py:func:`pysd.translate_to_julia`
   translates Vensim and XMILE models to Julia, to run them with
-  `PySD.jl <https://github.com/rogersamso/PySD.jl>`_ and SciML's solvers.
+  `PySD.jl <https://github.com/SDXorg/PySD.jl>`_ and SciML's solvers.
   Translated models need PySD.jl 0.14.0.  See :doc:`julia_builder`.
   (`@rogersamso <https://github.com/rogersamso>`_)
 
@@ -90,6 +90,10 @@ Performance
 
 Internal Changes
 ~~~~~~~~~~~~~~~~
+- The ``pysd/builders/julia/PySD.jl`` submodule now points at
+  https://github.com/SDXorg/PySD.jl over HTTPS, so it clones without SSH
+  keys.  Existing checkouts run ``git submodule sync``.
+  (`@rogersamso <https://github.com/rogersamso>`_)
 - The abstract model keeps the views' names as written in the model
   (``AbstractSection.view_titles``, optional), for builders that show them.
   (`@rogersamso <https://github.com/rogersamso>`_)
