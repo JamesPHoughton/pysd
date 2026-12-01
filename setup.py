@@ -31,7 +31,7 @@ setup(
     package_data={
         'translators': [
             '*/parsing_grammars/*.peg'
-        ]
+        ],
     },
     include_package_data=True
 )

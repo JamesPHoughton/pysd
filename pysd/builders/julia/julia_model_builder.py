@@ -9,7 +9,9 @@ Entry point::
 """
 from __future__ import annotations
 
+import dataclasses
 import itertools
+import math
 import re
 import textwrap
 from pathlib import Path
@@ -42,6 +44,7 @@ from pysd.translators.structures.abstract_expressions import (
     GetLookupsStructure,
     InitialStructure,
     IntegStructure,
+    LogicStructure,
     LookupsStructure,
     ReferenceStructure,
     SampleIfTrueStructure,
@@ -51,29 +54,87 @@ from pysd.translators.structures.abstract_expressions import (
 )
 
 from .julia_expressions_builder import (
-    HELPER_IMPLEMENTATIONS,
+    _not_implemented,
     InlineLookupRegistry,
     JuliaASTVisitor,
     format_number,
     lookup_interpolation_code,
 )
+from .macro_inliner import inline_macros
 from .namespace import JuliaNamespaceManager
 
+
+_CELL_REF_RE = re.compile(r"^\$?([A-Za-z]{1,3})\$?([0-9]+)$")
+
+
+def _cell_block(cell: str, coords: dict, transpose: bool) -> str:
+    """Turn a top-left cell into the block of cells a variable reads.
+
+    As Python PySD (``ExtConstant``): the shape is the variable's
+    dimensions without the ones of length 1, completed to 2D with a 1 on
+    the left (so a 1D variable reads one row), and reversed when the
+    reference is transposed (``*``).  Named ranges and single-element
+    variables are returned unchanged.
+    """
+    m = _CELL_REF_RE.match(cell)
+    sizes = [len(v) for v in coords.values() if len(v) > 1]
+    if not m or not sizes or len(sizes) > 2:
+        return cell
+    shape = [1] * (2 - len(sizes)) + sizes
+    if transpose:
+        shape.reverse()
+    col = 0
+    for ch in m.group(1).upper():
+        col = col * 26 + ord(ch) - ord("A") + 1
+    row = int(m.group(2))
+    last_col, last_row = col + shape[1] - 1, row + shape[0] - 1
+    letters = ""
+    while last_col:
+        last_col, rem = divmod(last_col - 1, 26)
+        letters = chr(ord("A") + rem) + letters
+    return f"{m.group(1).upper()}{row}:{letters}{last_row}"
+
+
+
+def _cell_blocks(cells) -> List[Tuple[List[int], ...]]:
+    """Split a set of index tuples into rectangular blocks (one list of
+    indices per dimension) that cover exactly those cells.
+
+    Values of the first index with the same remaining cells share a block;
+    the remaining cells are split the same way, dimension by dimension.
+    """
+    cells = set(cells)
+    if not cells:
+        return []
+    if len(next(iter(cells))) == 1:
+        return [(sorted(c[0] for c in cells),)]
+    rest: Dict[int, frozenset] = {}
+    for c in cells:
+        rest.setdefault(c[0], set()).add(c[1:])
+    groups: Dict[frozenset, List[int]] = {}
+    for i, sub in sorted(rest.items()):
+        groups.setdefault(frozenset(sub), []).append(i)
+    return [
+        (firsts, *block)
+        for sub, firsts in groups.items()
+        for block in _cell_blocks(sub)
+    ]
+
+
+def _ast_children(node) -> list:
+    """The parts of an abstract expression (a dataclass, or a list of them)."""
+    if isinstance(node, (list, tuple)):
+        return list(node)
+    if hasattr(node, "__dataclass_fields__"):
+        return [getattr(node, f) for f in node.__dataclass_fields__]
+    return []
+
+
+#: PySD.jl version the generated models are written for (checked on load).
+PYSD_JL_VERSION = "0.14.0"
+
 # Control variable identifiers produced by Vensim
-_CONTROL_IDENTIFIERS = frozenset(
-    {"initial_time", "final_time", "time_step", "saveper"}
-)
-
 # Structures that expand to auxiliary state variables (handled at element level)
-_STATEFUL_STRUCTURES = (
-    IntegStructure,
-    SmoothStructure,
-    SmoothNStructure,
-    DelayStructure,
-    DelayNStructure,
-    DelayFixedStructure,
-)
-
 # Structures not yet supported — emit a warning and a placeholder equation
 # Note: DataStructure is handled explicitly in _process_element (when the
 # component is AbstractData with a keyword, it reads from a .tab file at
@@ -84,6 +145,73 @@ _UNSUPPORTED_STRUCTURES = ()
 # ---------------------------------------------------------------------------
 # Top-level builder
 # ---------------------------------------------------------------------------
+
+
+#: Functions _eval_ast_at_t0 can evaluate on numbers (Vensim names, lower case)
+_T0_MATH = {
+    "sin": math.sin, "cos": math.cos, "tan": math.tan, "exp": math.exp,
+    "ln": math.log, "log": math.log10, "sqrt": math.sqrt, "abs": abs,
+    "integer": math.trunc, "max": max, "min": min,
+}
+
+
+def _is_number(expr: str) -> bool:
+    """Whether Julia code *expr* is a number (``5.0``, ``-20.0``)."""
+    try:
+        float(expr)
+    except ValueError:
+        return False
+    return True
+
+
+def _non_negative_flow(ast: IntegStructure, flow_expr: str, stock_ref: str) -> str:
+    """Flow of a stock, limited so a non-negative stock (XMILE) stays >= 0.
+
+    PySD's NonNegativeInteg sets the stock to max(stock + dt * flow, 0) after
+    each Euler step; with a fixed step that is the same as limiting the flow
+    to -stock / dt.
+    """
+    if getattr(ast, "non_negative", False):
+        return f"max({flow_expr}, -{stock_ref} / time_step)"
+    return flow_expr
+
+
+def expand_subscript_ranges(model: AbstractModel) -> AbstractModel:
+    """Expand subscript ranges defined with other ranges.
+
+    Vensim allows ``dim: A, subdim1, B`` where ``subdim1`` is itself a range;
+    the parser keeps the range name.  As Python PySD, the range is the list
+    of elements with each nested range replaced by its elements (recursively),
+    so ``dim`` has 2 + len(subdim1) elements.  Copy definitions such as
+    ``subdim2 copy: subdim2`` become the elements of the copied range.
+    """
+    import dataclasses
+
+    lists = {
+        sr.name: sr.subscripts
+        for section in model.sections for sr in section.subscripts
+        if isinstance(sr.subscripts, list)
+    }
+
+    def expand(name: str, seen: tuple) -> list:
+        out = []
+        for entry in lists[name]:
+            if entry in lists and entry not in seen:
+                out.extend(expand(entry, seen + (entry,)))
+            else:
+                out.append(entry)
+        return out
+
+    sections = []
+    for section in model.sections:
+        ranges = tuple(
+            dataclasses.replace(sr, subscripts=expand(sr.name, (sr.name,)))
+            if isinstance(sr.subscripts, list) else sr
+            for sr in section.subscripts
+        )
+        sections.append(dataclasses.replace(section, subscripts=ranges))
+    return dataclasses.replace(model, sections=tuple(sections))
+
 
 class JuliaModelBuilder:
     """Build a standalone Julia/ModelingToolkit model from an AbstractModel.
@@ -103,53 +231,23 @@ class JuliaModelBuilder:
         self,
         abstract_model: AbstractModel,
         data_format: str = "hardcoded",
-        backend: str = "ode",
     ) -> None:
         if data_format not in ("hardcoded", "json"):
             raise ValueError(
                 f"data_format must be 'hardcoded' or 'json', got {data_format!r}"
             )
-        if backend not in ("ode", "mtk"):
-            raise ValueError(
-                f"backend must be 'ode' or 'mtk', got {backend!r}"
-            )
+        abstract_model = expand_subscript_ranges(abstract_model)
         self.original_path = abstract_model.original_path
+        # Macros are expanded in place (macro_inliner), leaving the main section
+        abstract_model = inline_macros(abstract_model)
         self.sections = [
-            JuliaSectionBuilder(section, data_format=data_format, backend=backend)
+            JuliaSectionBuilder(section, data_format=data_format)
             for section in abstract_model.sections
         ]
 
     def build_model(self) -> Path:
-        """Translate all sections and return the path to the main ``.jl`` file.
-
-        The first section is always the main model.  Any additional sections
-        are Vensim macros; each gets its own ``<macro_name>.jl`` companion file.
-
-        Macro sections are built first so the main section knows their names
-        (to suppress spurious "Unknown Vensim function" warnings) and companion
-        file paths (to emit ``include()`` statements).
-        """
-        # Collect all macro Julia identifiers up-front so every section
-        # (including other macros doing cross-reference calls) can suppress
-        # "Unknown Vensim function" warnings for macro calls.
-        macro_names: Set[str] = {
-            re.sub(r"[^a-z0-9_]", "_", s.name.lower())
-            for s in self.sections[1:]
-        }
-
-        # Build macro sections first.
-        for section in self.sections[1:]:
-            section._known_macro_names = macro_names
-            section.build_section()
-
-        # Build main section with knowledge of all macro names + companion paths.
+        """Translate the model and return the path to the main ``.jl`` file."""
         main = self.sections[0]
-        main._known_macro_names = macro_names
-        main._macro_companion_paths = [
-            s._macro_companion_path
-            for s in self.sections[1:]
-            if getattr(s, "_macro_companion_path", None) is not None
-        ]
         main.build_section()
         return main.path
 
@@ -175,9 +273,7 @@ class JuliaSectionBuilder:
         self,
         abstract_section: AbstractSection,
         data_format: str = "hardcoded",
-        backend: str = "ode",
     ) -> None:
-        self.backend: str = backend
         self.name: str = abstract_section.name
         self.path: Path = abstract_section.path.with_suffix(".jl")
         self.root: Path = self.path.parent
@@ -186,14 +282,8 @@ class JuliaSectionBuilder:
         self.views_dict: Optional[dict] = abstract_section.views_dict
         self.abstract_elements: List[AbstractElement] = list(abstract_section.elements)
         self._abstract_subscripts = abstract_section.subscripts
-        # Macro parameters (populated from abstract_section.params for macro sections)
-        self._macro_params: List[str] = list(abstract_section.params)
-        # Set by JuliaModelBuilder before building: Julia ids of known macros
+        # Julia ids of macros, for the visitor (empty: macros are expanded in place)
         self._known_macro_names: Set[str] = set()
-        # Set by JuliaModelBuilder before building: companion paths of macro sections
-        self._macro_companion_paths: List[Path] = []
-        # Set by _build_macro_section: path to this section's companion .jl file
-        self._macro_companion_path: Optional[Path] = None
         self.data_format: str = data_format
         # JSON data accumulator — populated when data_format == "json"
         self._json_data: Dict[str, dict] = {
@@ -205,6 +295,7 @@ class JuliaSectionBuilder:
         self.namespace = JuliaNamespaceManager()
         self.inline_registry = InlineLookupRegistry()
         self.needed_helpers: Set[str] = set()
+        self._mtk_allocate: Set[str] = set()      # MTK: ALLOCATE functions as registered elements
 
         # Map subscript range name → number of elements
         self._subs_sizes: Dict[str, int] = {}
@@ -250,6 +341,25 @@ class JuliaSectionBuilder:
         # Map Julia identifier → comment string (units / documentation)
         self._var_comments: Dict[str, str] = {}
 
+        # What the translation writes as stocks that are exact only with Euler
+        # steps of TIME STEP (a DELAY FIXED whose delay time is unknown at
+        # translation time): the generated run_model refuses other solvers
+        self._euler_only: List[str] = []
+        # What is recorded at the model's ticks (fixed delays' inputs, samples'
+        # values), by key: its position here, from 1 (PySD.jl's PySDTicks)
+        self._tick_records: List[str] = []
+        # fixed delays whose initial value is an expression: computed at the
+        # first tick to freeze it there (MTK observes only what it is asked for)
+        self._tick_delays: List[str] = []
+        # whether an equation switches on the time (STEP, PULSE, Time >= 2015):
+        # the model then stops at the ticks too (see _finish_ticks)
+        self._time_switches: bool = False
+        # whether the model draws random numbers (once per tick: _lift_randoms)
+        self._randoms: bool = False
+        # the equations written for Euler steps of TIME STEP, by kind
+        # (_scan_stepwise): named in a warning when another solver runs
+        self._stepwise: Dict[str, List[str]] = {}
+
         # Accumulated declarations
         self.stock_decls: List[str] = []
         self.aux_decls: List[str] = []
@@ -291,172 +401,8 @@ class JuliaSectionBuilder:
     # Public interface
     # ------------------------------------------------------------------
 
-    def _build_macro_section(self) -> None:
-        """Generate a companion ``.jl`` file for a Vensim macro section.
-
-        **ODE backend**: emits a Julia function ``macro_name(params...)`` that
-        evaluates the macro's algebraic body and returns the output variable.
-        Stateful macros (containing INTEG stocks) are flagged with a warning
-        and a placeholder ``return 0.0`` is emitted.
-
-        **MTK backend**: emits the previous-style ``Equation[]`` vector
-        (``{macro_name}_eqs``) for use in ``ODESystem`` composition.
-        """
-        macro_jl_name = re.sub(r"[^a-z0-9_]", "_", self.name.lower())
-
-        # Add macro params to namespace so references to them inside the macro
-        # body don't produce "not found in namespace" warnings.
-        for param in self._macro_params:
-            clean = re.sub(r"[^a-z0-9_]", "_", param.lower())
-            self.namespace.namespace[param] = clean
-
-        # Populate namespace with element names
-        for elem in self.abstract_elements:
-            self.namespace.add_to_namespace(elem.name)
-
-        # Process all elements (macros have no control elements)
-        for elem in self.abstract_elements:
-            identifier = self.namespace.namespace[elem.name]
-            eqs = self._process_element(elem, identifier, is_control=False)
-            self.built_elements[identifier] = (eqs, False)
-
-        # Register inline lookups
-        for lut_name, xs, ys, itp_type in self.inline_registry.entries:
-            const_decl, func_decl, reg_decl = lookup_interpolation_code(
-                lut_name, xs, ys, itp_type
-            )
-            self.lookup_const_decls.append(const_decl)
-            self.lookup_func_decls.append(func_decl)
-            self.lookup_register_decls.append(reg_decl)
-
-        # Determine companion file path and write it
-        self.path = self.path.with_name(
-            f"{self.path.stem}_{macro_jl_name}.jl"
-        )
-        if self.data_format == "json":
-            self._write_data_json()
-
-        if self.backend == "ode":
-            text = self._build_macro_ode_text(macro_jl_name)
-        else:
-            text = self._build_macro_mtk_text(macro_jl_name)
-
-        self.path.write_text(text, encoding="UTF-8")
-        self._macro_companion_path = self.path
-
-    def _build_macro_ode_text(self, macro_jl_name: str) -> str:
-        """Return the companion file content for a macro in ODE-backend mode.
-
-        Generates a plain Julia function ``macro_name(params...)`` that
-        evaluates the macro body and returns the output variable.
-        """
-        all_eqs: List[str] = []
-        for eqs, _ in self.built_elements.values():
-            all_eqs.extend(eqs)
-
-        # Detect stateful macros (contain ODE equations D(x) ~ ...)
-        has_ode = any(
-            eq.strip().startswith("D(") or eq.strip().startswith("[D(")
-            for eq in all_eqs
-        )
-
-        param_list = ", ".join(
-            re.sub(r"[^a-z0-9_]", "_", p.lower()) for p in self._macro_params
-        )
-
-        if has_ode:
-            warn(
-                f"Macro '{macro_jl_name}' contains stocks (INTEG); "
-                "the ODE backend cannot inline stateful macros. "
-                "A placeholder function returning 0.0 is generated."
-            )
-            body = "    # Stateful macro — ODE stocks cannot be inlined; placeholder only.\n    return 0.0"
-        else:
-            # Collect algebraic equations and convert ~ → =
-            alg_eqs = [
-                eq for eq in all_eqs
-                if eq.strip() and not eq.strip().startswith("D(")
-                and not eq.strip().startswith("[D(")
-            ]
-            body_lines: List[str] = []
-            for eq in alg_eqs:
-                converted = self._convert_eq_to_assignment(eq.strip().rstrip(","))
-                body_lines.extend(f"    {line}" for line in converted)
-
-            # Return value: element whose Julia id matches the macro name,
-            # or the last element if no match.
-            return_id = macro_jl_name
-            if macro_jl_name not in self.built_elements:
-                ids = list(self.built_elements.keys())
-                return_id = ids[-1] if ids else macro_jl_name
-
-            if body_lines:
-                body = "\n".join(body_lines) + f"\n    return {return_id}"
-            else:
-                body = f"    return {return_id}"
-
-        # Build using/lookup preamble (DataInterpolations for inline lookups)
-        uses: List[str] = []
-        if self.lookup_const_decls:
-            uses.append("DataInterpolations")
-        if self.data_format == "json":
-            uses.append("JSON3")
-        using_line = f"using {', '.join(uses)}\n\n" if uses else ""
-        lookup_block = self._lookup_block() if self.lookup_const_decls else ""
-
-        return (
-            f"# Macro {self.name}\n"
-            f"# Translated using PySD version {__version__}\n\n"
-            f"{using_line}"
-            f"{lookup_block}"
-            f"function {macro_jl_name}({param_list})\n"
-            f"{body}\n"
-            f"end\n"
-        )
-
-    def _build_macro_mtk_text(self, macro_jl_name: str) -> str:
-        """Return the companion file content for a macro in MTK-backend mode."""
-        all_eqs: List[str] = []
-        for eqs, _ in self.built_elements.values():
-            all_eqs.extend(eqs)
-
-        eq_var = f"{macro_jl_name}_eqs"
-        eq_lines = ",\n    ".join(all_eqs) if all_eqs else ""
-        uses = ["ModelingToolkit", "Symbolics"]
-        if self.lookup_const_decls:
-            uses.append("DataInterpolations")
-        if self.data_format == "json":
-            uses.append("JSON3")
-        using_line = f"using {', '.join(uses)}"
-
-        return textwrap.dedent(f"""\
-            # Macro {self.name}
-            # Translated using PySD version {__version__}
-
-            {using_line}
-
-            {self._helpers_block()}
-            {self._lookup_block()}
-            {self._declarations_block()}
-            {eq_var} = Equation[
-                {eq_lines}
-            ]
-            """)
-
     def build_section(self) -> None:
-        """Build the section, writing one or more ``.jl`` files.
-
-        For macro sections (``type == 'macro'``) a standalone companion
-        ``.jl`` file is generated containing the macro's equations as a
-        Julia ``Equation`` vector named ``{macro_name}_eqs``.  The file
-        is written next to the main model file.
-        """
-        is_macro = (self.name != "__main__")
-
-        if is_macro:
-            self._build_macro_section()
-            return
-
+        """Build the section, writing its ``.jl`` file."""
         # First pass: populate the namespace with all element names
         for elem in self.abstract_elements:
             self.namespace.add_to_namespace(elem.name)
@@ -476,8 +422,10 @@ class JuliaSectionBuilder:
         for elem in self.abstract_elements:
             identifier = self.namespace.namespace.get(elem.name)
             if identifier and elem.components:
-                if all(isinstance(c.ast, GetLookupsStructure) for c in elem.components) or \
-                   any(isinstance(c.ast, GetDataStructure) for c in elem.components):
+                # (not a variable whose data parts are lifted: an array)
+                if all(isinstance(c.ast, GetLookupsStructure) for c in elem.components) or (
+                        any(isinstance(c.ast, GetDataStructure) for c in elem.components)
+                        and self._mixed_data_ranges(elem) is None):
                     self._lookup_func_names.add(identifier)
 
         # Emit subscript size constants (const N_DIMNAME = n)
@@ -522,30 +470,22 @@ class JuliaSectionBuilder:
         # Third pass: process non-control, non-INITIAL elements
         for elem, identifier, is_control in non_control_elems:
             eqs = self._process_element(elem, identifier, is_control)
-            self.built_elements[identifier] = (eqs, is_control)
+            self.built_elements[identifier] = (_last_definitions(elem, eqs), is_control)
 
         # Fourth pass: INITIAL elements (u0_entries now complete)
         for elem, identifier, is_control in initial_elems:
             eqs = self._process_element(elem, identifier, is_control)
-            self.built_elements[identifier] = (eqs, is_control)
+            self.built_elements[identifier] = (_last_definitions(elem, eqs), is_control)
+
+        self._finish_ticks()
 
         # Register any inline lookups collected while visiting ASTs
         for lut_name, xs, ys, itp_type in self.inline_registry.entries:
-            const_decl, func_decl, reg_decl = lookup_interpolation_code(lut_name, xs, ys, itp_type)
+            const_decl, func_decl, reg_decl = self._interpolation_code(lut_name, xs, ys, itp_type)
             self.lookup_const_decls.append(const_decl)
             self.lookup_func_decls.append(func_decl)
             self.lookup_register_decls.append(reg_decl)
-            if self.data_format == "json":
-                self._json_data["lookups"][lut_name] = {
-                    "x": list(xs), "y": list(ys),
-                    "interp_type": itp_type, "subscripts": [],
-                }
 
-        if self.split and self.views_dict and self.backend == "ode":
-            raise ValueError(
-                "split_views=True is not supported with backend='ode'. "
-                "Use backend='mtk' for modular (multi-file) builds."
-            )
         if self.split and self.views_dict:
             self._build_modular()
         else:
@@ -554,6 +494,22 @@ class JuliaSectionBuilder:
     # ------------------------------------------------------------------
     # Subscript helpers
     # ------------------------------------------------------------------
+
+    def _dispatch_n(self, comp: "AbstractComponent") -> str:
+        """Keyword arguments for pysd_xlsx_build_lookup_dispatch: ``n``, the
+        number of series (rows or columns from the start cell) that *comp*
+        covers, which PySD.jl needs in row and column mode; and ``method``,
+        the DATA keyword (HOLD BACKWARD, LOOK FORWARD), when given."""
+        kwargs = []
+        n = 1
+        for labels in self._comp_coords(comp).values():
+            n *= max(len(labels), 1)
+        if n > 1:
+            kwargs.append(f"n={n}")
+        keyword = getattr(comp, "keyword", None)
+        if keyword in ("hold_backward", "look_forward"):
+            kwargs.append(f"method=:{keyword}")
+        return "; " + ", ".join(kwargs) if kwargs else ""
 
     def _comp_coords(self, comp: "AbstractComponent") -> Dict[str, list]:
         """Build an ``{range_name: [element_labels]}`` coords dict for *comp*.
@@ -805,6 +761,16 @@ class JuliaSectionBuilder:
             f"{iv} in 1:{self._jl_n(d)}" for (d, _), iv in zip(dims, idx_vars)
         )
 
+    @staticmethod
+    def _nd_cells(dims: List[Tuple[str, int]], idx_vars: List[str], expr: str):
+        """Yield ``(index, expr)`` for every cell of *dims*, with the loop
+        variables in *expr* replaced by that cell's indices."""
+        for combo in itertools.product(*[range(1, n + 1) for _, n in dims]):
+            cell_expr = expr
+            for iv, val in zip(idx_vars, combo):
+                cell_expr = re.sub(rf"\b{iv}\b", str(val), cell_expr)
+            yield ", ".join(map(str, combo)), cell_expr
+
     def _nd_visitor(self, dims: List[Tuple[str, int]], idx_vars: List[str]) -> "JuliaASTVisitor":
         """Return a visitor with active subscript index context for N dims."""
         active_subs = {d: iv for (d, _), iv in zip(dims, idx_vars)}
@@ -813,7 +779,7 @@ class JuliaSectionBuilder:
             active_subs=active_subs, var_dims=self._var_dims,
             subs_sizes=self._subs_sizes, subs_elems=self._subs_elems,
             lookup_names=self._lookup_func_names, root=self.root,
-            macro_names=self._known_macro_names,
+            macro_names=self._known_macro_names, symbolic=True,
         )
 
 
@@ -888,6 +854,8 @@ class JuliaSectionBuilder:
         #     piecewise-defined auxiliaries (e.g. hist_share[elec]=0, [heat]=0,
         #     [liquids]=f(...)).
         if len(elem.components) > 1:
+            elem = self._lift_mixed_constants(elem, identifier)
+            elem = self._lift_mixed_data(elem, identifier)
             _has_except = any(comp.subscripts[1] for comp in elem.components)
             # Only apply per-element detection to plain auxiliary/constant
             # components — skip when the element uses external structures
@@ -898,10 +866,9 @@ class JuliaSectionBuilder:
                 for c in elem.components
             )
             _has_per_elem = not _is_external and any(
-                c.subscripts and c.subscripts[0]
-                and c.subscripts[0][0] not in self._subs_elems
-                and c.subscripts[0][0] in self._elem_to_range
-                for c in elem.components
+                sub not in self._subs_elems and sub in self._elem_to_range
+                for c in elem.components if c.subscripts
+                for sub in c.subscripts[0]
             )
             # Multi-component inline lookup tables (e.g. lookup1dim[A](...) ~~|
             # lookup1dim[B](...)) are all AbstractLookup + LookupsStructure.
@@ -913,7 +880,12 @@ class JuliaSectionBuilder:
             if _all_inline_lookups:
                 return self._process_subscripted_inline_lookup(elem, identifier)
 
-            if _has_except or _has_per_elem:
+            # Components over different subranges (x[Disp, Mat] = 0;
+            # x[Var, Mat] = ...): each covers its own elements
+            _subs_lists = [tuple(c.subscripts[0]) for c in elem.components if c.subscripts]
+            _has_subrange_split = not _is_external and len(set(_subs_lists)) > 1
+
+            if _has_except or _has_per_elem or _has_subrange_split:
                 return self._process_except_element(elem, identifier, is_control)
 
         comp = elem.components[0]
@@ -932,12 +904,12 @@ class JuliaSectionBuilder:
             self.namespace, self.inline_registry, self.needed_helpers,
             var_dims=self._var_dims, subs_sizes=self._subs_sizes,
             subs_elems=self._subs_elems, lookup_names=self._lookup_func_names,
-            root=self.root, macro_names=self._known_macro_names,
+            root=self.root, macro_names=self._known_macro_names, symbolic=True,
         )
 
         # ---- Named lookup table ----------------------------------------
         if isinstance(comp, AbstractLookup) and isinstance(ast, LookupsStructure):
-            const_decl, func_decl, reg_decl = lookup_interpolation_code(
+            const_decl, func_decl, reg_decl = self._interpolation_code(
                 identifier, ast.x, ast.y, ast.type
             )
             self.lookup_const_decls.append(const_decl)
@@ -970,6 +942,7 @@ class JuliaSectionBuilder:
             if ndim == 0:
                 self.stock_decls.append(f"@variables {identifier}(t)")
                 self.u0_entries.append(f"{identifier} => {initial_expr}")
+                flow_expr = _non_negative_flow(ast, flow_expr, identifier)
                 return [f"D({identifier}) ~ {flow_expr}"]
             elif ndim == 1:
                 (d0, n0) = dims[0]
@@ -995,6 +968,7 @@ class JuliaSectionBuilder:
                         self.u0_entries.append(
                             f"{identifier}[{i}] => {init_nd1.replace('_i0', str(i))}"
                         )
+                flow_nd1 = _non_negative_flow(ast, flow_nd1, f"{identifier}[_i0]")
                 return [
                     f"[D({identifier}[_i0]) ~ {flow_nd1} "
                     f"for _i0 in 1:{self._jl_n(d0)}]..."
@@ -1034,6 +1008,7 @@ class JuliaSectionBuilder:
                         for var, val in zip(idx_vars, idx_combo):
                             init_val = init_val.replace(var, str(val))
                         self.u0_entries.append(f"{identifier}[{idx_s}] => {init_val}")
+                flow_nd = _non_negative_flow(ast, flow_nd, f"{identifier}[{idx_str}]")
                 return [
                     f"[D({identifier}[{idx_str}]) ~ {flow_nd} "
                     f"for {self._for_clause(dims, idx_vars)}]..."
@@ -1067,21 +1042,27 @@ class JuliaSectionBuilder:
             except (TypeError, ValueError):
                 order = None
                 if isinstance(ast, DelayNStructure):
+                    # the order is read once, at the initial time, and truncated
                     t0_val = self._eval_ast_at_t0(ast.order)
                     if t0_val is not None:
-                        order = max(1, round(t0_val))
+                        order = max(1, int(t0_val))
                 if order is None:
                     warn(
                         f"DELAY with non-integer order for '{elem.name}'; defaulting to 3."
                     )
                     order = 3
+            # As Python PySD: lower the order while order * time_step exceeds
+            # the delay time (at the initial time)
+            delay0 = self._eval_ast_at_t0(ast.delay_time)
+            ts0 = self._eval_ast_at_t0(ReferenceStructure("time_step"))
+            if delay0 is not None and ts0:
+                while order > 1 and order * ts0 > delay0:
+                    order -= 1
             return self._expand_delay(identifier, ast, visitor, order=order, dims=dims)
 
         # ---- DELAY FIXED ------------------------------------------------
-        # Approximate DELAY FIXED as a first-order ODE delay (same formula
-        # as DELAY1 with order=1).  True fixed delays need a DDE solver
-        # that ModelingToolkit/OrdinaryDiffEq does not support, so this is
-        # the best we can do in the MTK ODE framework.
+        # N-stage pipeline, N from the delay time at the initial time (first-order
+        # approximation only if that cannot be evaluated); see _expand_delay_fixed.
         if isinstance(ast, DelayFixedStructure):
             return self._expand_delay_fixed(identifier, ast, visitor, dims=dims)
 
@@ -1098,14 +1079,18 @@ class JuliaSectionBuilder:
             for c in elem.components
         )
         if _const_like:
-            julia_val = self._read_get_constants(elem, identifier)
+            julia_val = None
+            if self.data_format == "json" and not is_control:
+                # read now and stored in the JSON; read from the file when
+                # the model loads if that fails
+                julia_val = self._json_constant(elem, identifier)
+            if julia_val is None:
+                julia_val = self._read_get_constants(elem, identifier)
             if julia_val is not None:
                 if is_control:
                     if identifier in self.control_vals:
                         self.control_vals[identifier] = julia_val
                     return []
-                if self.data_format == "json":
-                    self._json_accumulate_constant(elem, identifier, julia_val)
                 has_subs = any(
                     bool(self._comp_coords(c)) for c in elem.components
                 )
@@ -1143,11 +1128,11 @@ class JuliaSectionBuilder:
 
         # ---- TREND ------------------------------------------------------
         if isinstance(ast, TrendStructure):
-            return self._expand_trend(identifier, ast, visitor)
+            return self._expand_trend(identifier, ast, visitor, dims=dims)
 
         # ---- FORECAST ---------------------------------------------------
         if isinstance(ast, ForecastStructure):
-            return self._expand_forecast(identifier, ast, visitor)
+            return self._expand_forecast(identifier, ast, visitor, dims=dims)
 
         # ---- SAMPLE IF TRUE ---------------------------------------------
         if isinstance(ast, SampleIfTrueStructure):
@@ -1155,7 +1140,7 @@ class JuliaSectionBuilder:
 
         # ---- ALLOCATE AVAILABLE / ALLOCATE BY PRIORITY ------------------
         if isinstance(ast, (AllocateAvailableStructure, AllocateByPriorityStructure)):
-            return self._expand_allocate(identifier, ast, visitor)
+            return self._expand_allocate(identifier, ast, visitor, dims=dims)
 
         # ---- DataStructure (tab-file DATA variable) ----------------------
         # AbstractData + DataStructure = DATA variable reading from a .tab file
@@ -1163,12 +1148,8 @@ class JuliaSectionBuilder:
             if isinstance(comp, AbstractData):
                 return self._process_tab_data_structure(elem, identifier, comp)
             # Non-AbstractData with DataStructure AST: fall through to unsupported
-            warn(
-                f"'DataStructure' for '{elem.name}' is not supported in the "
-                "Julia builder — emitting placeholder equation."
-            )
             self.aux_decls.append(f"@variables {identifier}(t)")
-            return [f"# UNSUPPORTED(DataStructure): {identifier} ~ 0.0"]
+            return [f"{identifier} ~ {_not_implemented(f'DataStructure ({elem.name})', [])}"]
 
         # ---- Remaining unsupported structures ---------------------------
         if isinstance(ast, _UNSUPPORTED_STRUCTURES):  # pragma: no cover  # empty tuple, always False
@@ -1193,17 +1174,16 @@ class JuliaSectionBuilder:
                 self.param_decls.append(
                     f"@parameters {identifier} = {value_expr}{lim_comment}"
                 )
-                if self.data_format == "json":
-                    try:
-                        self._json_data["constants"][identifier] = {
-                            "dims": [], "coords": {},
-                            "values": float(value_expr),
-                            "units": elem.units or "",
-                        }
-                        self._json_add_limits(elem, identifier)
-                    except (ValueError, TypeError):
-                        pass
             else:
+                import numpy as _np
+                if isinstance(ast, _np.ndarray) and ndim >= 2:
+                    # The values as a Julia array of the variable's shape, from
+                    # Vensim's row-major order (Julia arrays are column-major)
+                    flat = ", ".join(format_number(float(v)) for v in ast.flatten())
+                    sizes = [self._jl_n(d) for d, _ in dims]
+                    perm = ", ".join(str(k) for k in range(ndim, 0, -1))
+                    value_expr = (f"permutedims(reshape(Float64[{flat}], "
+                                  f"{', '.join(reversed(sizes))}), ({perm}))")
                 self.param_decls.append(
                     f"@parameters {identifier}[{self._range_str(dims)}] = {value_expr}{lim_comment}"
                 )
@@ -1266,6 +1246,10 @@ class JuliaSectionBuilder:
             try:
                 import numpy as _np
                 expected_shape = tuple(n for _, n in dims)
+                if (isinstance(ast, _np.ndarray) and ast.shape != expected_shape
+                        and ast.size == int(_np.prod(expected_shape))):
+                    # e.g. TABBED ARRAY gives the values as one row-major list
+                    ast = ast.reshape(expected_shape)
                 if isinstance(ast, _np.ndarray) and ast.shape == expected_shape:
                     if is_control:
                         return []
@@ -1372,6 +1356,125 @@ class JuliaSectionBuilder:
     # EXCEPT subscript exclusion
     # ------------------------------------------------------------------
 
+    def _lift_mixed_constants(
+        self, elem: AbstractElement, identifier: str
+    ) -> AbstractElement:
+        """A variable defined in parts where some parts are GET CONSTANTS and
+        others are equations (``x[a1] = GET DIRECT CONSTANTS(...)``,
+        ``x[a2] = y * 2``): each constant
+        part is read into its own module constant and referenced from that
+        part, so the variable is built like any variable defined in parts."""
+        comps = elem.components
+        if not any(isinstance(c.ast, GetConstantsStructure) for c in comps) or all(
+            isinstance(c.ast, (GetConstantsStructure, int, float)) for c in comps
+        ):
+            return elem
+        lifted = []
+        for k, comp in enumerate(comps):
+            if isinstance(comp.ast, GetConstantsStructure):
+                name = f"_{identifier}_constant_{k}"
+                part = AbstractElement(name=name, components=[comp])
+                value = (self._json_constant(part, name)
+                         if self.data_format == "json" else None)
+                if value is None:
+                    value = self._read_get_constants(part, name)
+                self.namespace.namespace[name] = name
+                self.ext_const_decls.append(f"const {name} = {value}")
+                # (indexed by the ranges its part is defined over)
+                over = [sub for sub in (comp.subscripts[0] if comp.subscripts else [])
+                        if sub in self._subs_elems]
+                if over:
+                    self._var_dims[name] = over
+                comp = dataclasses.replace(comp, ast=ReferenceStructure(name))
+            lifted.append(comp)
+        return dataclasses.replace(elem, components=lifted)
+
+    def _mixed_data_ranges(self, elem: AbstractElement) -> Optional[List[List[str]]]:
+        """For a variable whose GET DATA parts _lift_mixed_data lifts: the
+        range each data part is defined over (none, or the variable's own
+        at that position), in order; otherwise None."""
+        comps = elem.components
+        is_data = [isinstance(c.ast, GetDataStructure) for c in comps]
+        if len(comps) < 2 or not any(is_data) or all(is_data):
+            return None
+        var_dims = [d for d, _ in self._element_dims(elem)]
+        ranges = []
+        for comp, data in zip(comps, is_data):
+            if not data:
+                continue
+            subs = list(comp.subscripts[0]) if comp.subscripts else []
+            over = [(pos, sub) for pos, sub in enumerate(subs) if sub in self._subs_elems]
+            if len(over) > 1 or any(pos >= len(var_dims) or var_dims[pos] != sub
+                                    for pos, sub in over):
+                return None
+            ranges.append([sub for _, sub in over])
+        return ranges
+
+    def _lift_mixed_data(
+        self, elem: AbstractElement, identifier: str
+    ) -> AbstractElement:
+        """A variable defined in parts where some parts are GET DATA and others
+        are not (``x[a1] := GET DIRECT DATA(...)``, ``x[a2] = 5``): each data
+        part is read into a function of its own, of the time (and of the
+        index of the one range it is defined over, if any), and referenced
+        from that part, so the variable is built like any variable defined in
+        parts, as the DSL backend does.  Parts over more than one range, or
+        over a range other than the variable's at that position, are left to
+        _process_get_data."""
+        ranges = self._mixed_data_ranges(elem)
+        if ranges is None:
+            return elem
+        lifted, data_parts = [], iter(ranges)
+        for k, comp in enumerate(elem.components):
+            if isinstance(comp.ast, GetDataStructure):
+                name = f"_{identifier}_data_{k}"
+                ast, over = comp.ast, next(data_parts)
+                args = "i, x" if over else "x"
+                if self.data_format == "json":
+                    self._json_data_part(name, comp)
+                else:
+                    self.lookup_const_decls.append(
+                        f"const {name}_fns = pysd_xlsx_build_lookup_dispatch("
+                        f'joinpath(@__DIR__, "{ast.file}"), "{ast.tab}", '
+                        f'"{ast.time_row_or_col}", "{ast.cell}"{self._dispatch_n(comp)})')
+                self.lookup_func_decls.append(f"{name}({args}) = {name}_fns[{'i' if over else 1}](x)")
+                self.lookup_register_decls.append(
+                    f"@register_symbolic {name}({'i::Integer, ' if over else ''}x::Real)")
+                self.namespace.namespace[name] = name
+                self.lookup_identifiers.add(name)
+                self._lookup_func_names.add(name)
+                if over:
+                    self._var_dims[name] = over
+                comp = dataclasses.replace(comp, ast=ReferenceStructure(name))
+            lifted.append(comp)
+        return dataclasses.replace(elem, components=lifted)
+
+    def _json_data_part(self, name: str, comp: "AbstractComponent") -> None:
+        """A GET DATA part of a variable defined in parts, read now with the
+        JSON data format: one series per element of the part (in the JSON),
+        and ``<name>_fns``, the functions of the time that give them."""
+        import numpy as np
+        from pysd.py_backend.external import ExtData
+        ast, coords = comp.ast, self._comp_coords(comp)
+        ext = ExtData(
+            file_name=ast.file, tab=ast.tab, time_row_or_col=ast.time_row_or_col,
+            cell=ast.cell, interp=getattr(comp, "keyword", None) or "interpolate",
+            coords=coords, root=self.root, final_coords=coords, py_name=name)
+        ext.initialize()
+        xs = [float(t) for t in ext.data.coords["time"].values]
+        # time first, then one column per element of the part
+        cols = np.asarray(ext.data.values, dtype=float).reshape(len(xs), -1)
+        itp = _vensim_keyword_to_itp_type(getattr(comp, "keyword", None))
+        fns = []
+        for k in range(cols.shape[1]):
+            const_decl, func_decl, _ = self._interpolation_code(
+                f"{name}_{k + 1}", xs, cols[:, k], itp, kind="data")
+            self.lookup_const_decls.append(const_decl)
+            self.lookup_func_decls.append(func_decl)
+            fns.append(f"{name}_{k + 1}")
+        # after the functions it lists
+        self.lookup_func_decls.append(f"const {name}_fns = [{', '.join(fns)}]")
+
     def _process_except_element(
         self,
         elem: AbstractElement,
@@ -1412,7 +1515,7 @@ class JuliaSectionBuilder:
             visitor = JuliaASTVisitor(
                 self.namespace, self.inline_registry, self.needed_helpers,
                 subs_sizes=self._subs_sizes, root=self.root,
-                macro_names=self._known_macro_names,
+                macro_names=self._known_macro_names, symbolic=True,
             )
             rhs = visitor.visit(comp.ast)
             if not is_control:
@@ -1484,7 +1587,7 @@ class JuliaSectionBuilder:
                     self.namespace, self.inline_registry, self.needed_helpers,
                     var_dims=self._var_dims, subs_sizes=self._subs_sizes,
                     subs_elems=self._subs_elems, lookup_names=self._lookup_func_names,
-                    root=self.root, macro_names=self._known_macro_names,
+                    root=self.root, macro_names=self._known_macro_names, symbolic=True,
                 )
                 value_expr = visitor.visit(comp.ast)
                 for idx in covered_indices:
@@ -1501,11 +1604,13 @@ class JuliaSectionBuilder:
                         ),
                         var_dims=self._var_dims, subs_sizes=self._subs_sizes,
                         subs_elems=self._subs_elems, lookup_names=self._lookup_func_names,
-                        root=self.root, macro_names=self._known_macro_names,
+                        root=self.root, macro_names=self._known_macro_names, symbolic=True,
                     )
                     flow_expr = vis_idx.visit(comp.ast.flow)
                     init_expr = vis_idx.visit(comp.ast.initial)
                     self.u0_entries.append(f"{identifier}[{idx}] => {init_expr}")
+                    flow_expr = _non_negative_flow(
+                        comp.ast, flow_expr, f"{identifier}[{idx}]")
                     equations.append(f"D({identifier}[{idx}]) ~ {flow_expr}")
 
             elif isinstance(comp.ast, DelayFixedStructure):
@@ -1519,7 +1624,7 @@ class JuliaSectionBuilder:
                         ),
                         var_dims=self._var_dims, subs_sizes=self._subs_sizes,
                         subs_elems=self._subs_elems, lookup_names=self._lookup_func_names,
-                        root=self.root, macro_names=self._known_macro_names,
+                        root=self.root, macro_names=self._known_macro_names, symbolic=True,
                     )
                     input_expr = vis_idx.visit(comp.ast.input)
                     delay_expr = vis_idx.visit(comp.ast.delay_time)
@@ -1530,6 +1635,17 @@ class JuliaSectionBuilder:
                         f"({input_expr} - {df_name}[{idx}]) / {delay_expr}"
                     )
                     equations.append(f"{identifier}[{idx}] ~ {df_name}[{idx}]")
+
+            elif (def_subs and def_subs[0] == dim_name and covered_indices
+                  and not isinstance(comp.ast, (int, float))):
+                # Auxiliary component over the full range (but the excluded
+                # elements): one loop over its elements, as without EXCEPT
+                rhs_expr = self._nd_visitor(dims, ["_i0"]).visit(comp.ast)
+                index_list = (f"1:{self._jl_n(dim_name)}"
+                              if covered_indices == list(range(1, len(dim_elems) + 1))
+                              else "[" + ", ".join(str(i) for i in covered_indices) + "]")
+                equations.append(
+                    f"[{identifier}[_i0] ~ {rhs_expr} for _i0 in {index_list}]...")
 
             else:
                 # Auxiliary component — use a per-index visitor with aligned
@@ -1542,7 +1658,7 @@ class JuliaSectionBuilder:
                         ),
                         var_dims=self._var_dims, subs_sizes=self._subs_sizes,
                         subs_elems=self._subs_elems, lookup_names=self._lookup_func_names,
-                        root=self.root, macro_names=self._known_macro_names,
+                        root=self.root, macro_names=self._known_macro_names, symbolic=True,
                     )
                     rhs_expr = vis_idx.visit(comp.ast)
                     equations.append(f"{identifier}[{idx}] ~ {rhs_expr}")
@@ -1612,54 +1728,77 @@ class JuliaSectionBuilder:
                     for j in exc1_idx:
                         excluded.add((i, j))
 
-            final0 = [i for i in covered0 if all((i, j) not in excluded for j in covered1)]
-            final1 = covered1  # column coverage doesn't change
-
-            if not final0 or not final1:
+            # The cells this component defines, grouped into blocks of rows
+            # that cover the same columns (EXCEPT may remove single cells)
+            row_cols: Dict[int, Tuple[int, ...]] = {}
+            for i in covered0:
+                cols = tuple(j for j in covered1 if (i, j) not in excluded)
+                if cols:
+                    row_cols[i] = cols
+            blocks: Dict[Tuple[int, ...], List[int]] = {}
+            for i, cols in row_cols.items():
+                blocks.setdefault(cols, []).append(i)
+            if not blocks:
                 continue
+            # Ranges of this component that stand for the loops over the
+            # variable's dimensions (x[dim1up, d3] inside x[dim1, dim2])
+            aliases = {
+                spec: dim for spec, dim in ((sub0_spec, dim0_name), (sub1_spec, dim1_name))
+                if spec != dim and spec in self._subs_sizes
+            }
 
             if isinstance(comp.ast, IntegStructure):
-                # Stock component — emit per-pair D(identifier[i,j]) ODE equations.
-                for i0 in final0:
-                    for i1 in final1:
-                        if (i0, i1) in excluded:  # pragma: no cover  # unreachable: final0 only contains rows unexcluded for all cols
-                            continue
-                        vis_ij = JuliaASTVisitor(
-                            self.namespace, self.inline_registry, self.needed_helpers,
-                            active_subs={dim0_name: str(i0), dim1_name: str(i1)},
-                            var_dims=self._var_dims, subs_sizes=self._subs_sizes,
-                            subs_elems=self._subs_elems, lookup_names=self._lookup_func_names,
-                            root=self.root, macro_names=self._known_macro_names,
-                        )
-                        flow_expr = vis_ij.visit(comp.ast.flow)
-                        init_expr = vis_ij.visit(comp.ast.initial)
-                        self.u0_entries.append(f"{identifier}[{i0}, {i1}] => {init_expr}")
-                        equations.append(f"D({identifier}[{i0}, {i1}]) ~ {flow_expr}")
+                # Stock component: one u0 entry per cell, and the flows as one
+                # comprehension per block of rows that cover the same columns
+                vnd = self._nd_visitor(dims, ["_i0", "_i1"])
+                vnd.sub_aliases = aliases
+                flow_expr = vnd.visit(comp.ast.flow)
+                init_expr = vnd.visit(comp.ast.initial)
+                flow_expr = _non_negative_flow(
+                    comp.ast, flow_expr, f"{identifier}[_i0, _i1]")
+                for i0, cols in row_cols.items():
+                    for i1 in cols:
+                        init_val = re.sub(r"\b_i0\b", str(i0), init_expr)
+                        init_val = re.sub(r"\b_i1\b", str(i1), init_val)
+                        self.u0_entries.append(f"{identifier}[{i0}, {i1}] => {init_val}")
+                for cols, rows in blocks.items():
+                    row_str = "[" + ", ".join(str(i) for i in rows) + "]"
+                    col_str = "[" + ", ".join(str(j) for j in cols) + "]"
+                    equations.append(
+                        f"[D({identifier}[_i0, _i1]) ~ {flow_expr} "
+                        f"for _i0 in {row_str}, _i1 in {col_str}]..."
+                    )
             else:
-                # Auxiliary component — use comprehension over remaining index ranges.
-                # Check if all remaining rows still cover the full column range
-                # (so we can use a range expression rather than an explicit list).
-                full_col_range = list(range(1, len(dim1_elems) + 1))
-                use_full_cols = final1 == full_col_range
+                # Auxiliary component — one comprehension per block of rows
+                # that cover the same columns.
+                full_rows = list(range(1, len(dim0_elems) + 1))
+                full_cols = list(range(1, len(dim1_elems) + 1))
+                if len(blocks) == 1:
+                    (cols, rows), = blocks.items()
+                    arr_eqs = self._ndarray_component_eqs(
+                        identifier, comp.ast, [rows, list(cols)]
+                    )
+                    if arr_eqs is not None:
+                        equations.extend(arr_eqs)
+                        continue
 
                 vnd = self._nd_visitor(dims, ["_i0", "_i1"])
+                vnd.sub_aliases = aliases
                 rhs_expr = vnd.visit(comp.ast)
 
-                row_str = (
-                    f"1:{self._jl_n(dim0_name)}"
-                    if final0 == list(range(1, len(dim0_elems) + 1))
-                    else "[" + ", ".join(str(i) for i in final0) + "]"
-                )
-                col_str = (
-                    f"1:{self._jl_n(dim1_name)}"
-                    if use_full_cols
-                    else "[" + ", ".join(str(j) for j in final1) + "]"
-                )
-
-                equations.append(
-                    f"[{identifier}[_i0, _i1] ~ {rhs_expr} "
-                    f"for _i0 in {row_str}, _i1 in {col_str}]..."
-                )
+                for cols, rows in blocks.items():
+                    row_str = (
+                        f"1:{self._jl_n(dim0_name)}" if rows == full_rows
+                        else "[" + ", ".join(str(i) for i in rows) + "]"
+                    )
+                    col_str = (
+                        f"1:{self._jl_n(dim1_name)}" if list(cols) == full_cols
+                        else "[" + ", ".join(str(j) for j in cols) + "]"
+                    )
+                    equations.append(
+                        f"[{identifier}[_i0, _i1] ~ {rhs_expr} "
+                        f"for _i0 in {row_str}, _i1 in {col_str}]..."
+                    )
 
         if not is_control:
             if has_integ_2d:
@@ -1671,6 +1810,31 @@ class JuliaSectionBuilder:
                     f"@variables {identifier}(t)[{self._range_str(dims)}]"
                 )
         return equations
+
+    @staticmethod
+    def _ndarray_component_eqs(
+        identifier: str, value, covered: List[List[int]]
+    ) -> Optional[List[str]]:
+        """Per-element equations for a component whose value is a numpy array.
+
+        *covered* holds, per dimension, the 1-based indices the component
+        defines (e.g. ``[[1, 2, 3], [1, 2], [2]]`` for ``x[A, B, b2]``).  The
+        array holds one value per covered element (dimensions of length 1 may
+        be dropped), so it is reshaped to the covered shape and walked in the
+        same order as the index combinations.  Returns ``None`` when *value*
+        is not an array of matching size.
+        """
+        import numpy as _np
+        if not isinstance(value, _np.ndarray):
+            return None
+        shape = [len(c) for c in covered]
+        if value.size != int(_np.prod(shape)):
+            return None
+        arr = value.astype(float).reshape(shape)
+        return [
+            f"{identifier}[{', '.join(map(str, idx))}] ~ {format_number(float(arr[pos]))}"
+            for pos, idx in zip(_np.ndindex(*shape), itertools.product(*covered))
+        ]
 
     def _process_except_element_3d(
         self,
@@ -1700,6 +1864,7 @@ class JuliaSectionBuilder:
             return [i + 1 for i, e in enumerate(dim_elems) if e == spec]
 
         equations: List[str] = []
+        has_integ = False
 
         for comp in elem.components:
             s0 = comp.subscripts[0][0] if len(comp.subscripts[0]) > 0 else dim0_name
@@ -1724,19 +1889,28 @@ class JuliaSectionBuilder:
                         for k in exc2:
                             excluded.add((i, j, k))
 
-            # Apply exclusion to dim0; keep dim1 and dim2 as-is
-            final0 = [
-                i for i in covered0
-                if not all((i, j, k) in excluded for j in covered1 for k in covered2)
-            ]
-            final1 = covered1
-            final2 = covered2
-
-            if not final0 or not final1 or not final2:
+            # The cells this component defines (EXCEPT may remove single
+            # cells), as rectangular blocks
+            cells = set(itertools.product(covered0, covered1, covered2)) - excluded
+            blocks = _cell_blocks(cells)
+            if not blocks:
                 continue
 
+            if len(blocks) == 1:
+                arr_eqs = self._ndarray_component_eqs(
+                    identifier, comp.ast, list(blocks[0])
+                )
+                if arr_eqs is not None:
+                    equations.extend(arr_eqs)
+                    continue
+
             vnd = self._nd_visitor(dims, ["_i0", "_i1", "_i2"])
-            rhs_expr = vnd.visit(comp.ast)
+            # Ranges of this component that stand for the loops over the
+            # variable's dimensions (x[REGION, SEC A, …] inside x[REGION, SEC ALL, …])
+            vnd.sub_aliases = {
+                spec: dim for spec, dim in ((s0, dim0_name), (s1, dim1_name), (s2, dim2_name))
+                if spec != dim and spec in self._subs_sizes
+            }
 
             def _idx_str(indices: List[int], dim_elems: List[str], dim_name: str) -> str:
                 full = list(range(1, len(dim_elems) + 1))
@@ -1744,17 +1918,43 @@ class JuliaSectionBuilder:
                     return f"1:{self._jl_n(dim_name)}"
                 return "[" + ", ".join(str(i) for i in indices) + "]"
 
-            d0_str = _idx_str(final0, dim0_elems, dim0_name)
-            d1_str = _idx_str(final1, dim1_elems, dim1_name)
-            d2_str = _idx_str(final2, dim2_elems, dim2_name)
+            def _for_clause(block) -> str:
+                return "for " + ", ".join(
+                    f"{iv} in {_idx_str(idx, elems, name)}"
+                    for iv, idx, elems, name in zip(
+                        ("_i0", "_i1", "_i2"), block,
+                        (dim0_elems, dim1_elems, dim2_elems),
+                        (dim0_name, dim1_name, dim2_name)))
 
-            equations.append(
-                f"[{identifier}[_i0, _i1, _i2] ~ {rhs_expr} "
-                f"for _i0 in {d0_str}, _i1 in {d1_str}, _i2 in {d2_str}]..."
-            )
+            if isinstance(comp.ast, IntegStructure):
+                # Stock component (e.g. Stock A[A, B, Depth 1] = INTEG(...)):
+                # one u0 entry per covered element, flows as a comprehension.
+                has_integ = True
+                flow_expr = vnd.visit(comp.ast.flow)
+                init_expr = vnd.visit(comp.ast.initial)
+                for combo in sorted(cells):
+                    init_val = init_expr
+                    for var, val in zip(("_i0", "_i1", "_i2"), combo):
+                        init_val = re.sub(rf"\b{var}\b", str(val), init_val)
+                    idx_s = ", ".join(str(i) for i in combo)
+                    self.u0_entries.append(f"{identifier}[{idx_s}] => {init_val}")
+                flow_expr = _non_negative_flow(
+                    comp.ast, flow_expr, f"{identifier}[_i0, _i1, _i2]")
+                for block in blocks:
+                    equations.append(
+                        f"[D({identifier}[_i0, _i1, _i2]) ~ {flow_expr} {_for_clause(block)}]..."
+                    )
+                continue
+
+            rhs_expr = vnd.visit(comp.ast)
+            for block in blocks:
+                equations.append(
+                    f"[{identifier}[_i0, _i1, _i2] ~ {rhs_expr} {_for_clause(block)}]..."
+                )
 
         if not is_control:
-            self.aux_decls.append(
+            decls = self.stock_decls if has_integ else self.aux_decls
+            decls.append(
                 f"@variables {identifier}(t)[{self._range_str(dims)}]"
             )
         return equations
@@ -1824,12 +2024,15 @@ class JuliaSectionBuilder:
         eqs: List[str] = []
 
         if dims:
-            # Subscripted SMOOTH — each internal level is an array.
-            (d0, n0) = dims[0]
-            vnd = self._nd_visitor(dims, ["_i0"])
+            # Subscripted SMOOTH — each internal level is an array over the
+            # variable's dimensions (any number of them).
+            idx = self._idx_vars(len(dims))
+            vnd = self._nd_visitor(dims, idx)
             input_nd = vnd.visit(ast.input)
             st_nd = vnd.visit(ast.smooth_time)
             init_nd = vnd.visit(ast.initial)
+            for_clause = self._for_clause(dims, idx)
+            cell = ", ".join(idx)
 
             prev_nd = input_nd
             for i in range(1, order + 1):
@@ -1838,20 +2041,19 @@ class JuliaSectionBuilder:
                 self.stock_decls.append(
                     f"@variables {lv_name}(t)[{self._range_str(dims)}]"
                 )
-                for idx in range(1, n0 + 1):
-                    init_i = init_nd.replace("_i0", str(idx))
-                    self.u0_entries.append(f"{lv_name}[{idx}] => {init_i}")
-                lv_ref = f"{lv_name}[_i0]"
+                for index, init_i in self._nd_cells(dims, idx, init_nd):
+                    self.u0_entries.append(f"{lv_name}[{index}] => {init_i}")
+                lv_ref = f"{lv_name}[{cell}]"
                 eqs.append(
                     f"[D({lv_ref}) ~ ({prev_nd} - {lv_ref}) / "
-                    f"({st_nd} / {order}) for _i0 in 1:{self._jl_n(d0)}]..."
+                    f"({st_nd} / {order}) for {for_clause}]..."
                 )
                 prev_nd = lv_ref
             self.aux_decls.append(
                 f"@variables {identifier}(t)[{self._range_str(dims)}]"
             )
             eqs.append(
-                f"[{identifier}[_i0] ~ {prev_nd} for _i0 in 1:{self._jl_n(d0)}]..."
+                f"[{identifier}[{cell}] ~ {prev_nd} for {for_clause}]..."
             )
         else:
             # Materialise the input: if it's itself a complex structure (e.g.
@@ -1909,9 +2111,13 @@ class JuliaSectionBuilder:
             for_clause = self._for_clause(dims, idx_vars)
             ranges_list = [range(1, size + 1) for _, size in dims]
 
-            rate_nd = f"({order} / ({delay_time_nd}))"
+            stage_times, out_time = self._delay_stage_times(
+                identifier, ast, delay_time_nd, delay_time_nd, order, eqs,
+                dims=dims, idx=idx_str_t, for_clause=for_clause,
+                ranges=ranges_list, idx_vars=idx_vars)
             prev_nd = input_nd
             for stage in range(1, order + 1):
+                rate_nd = f"({order} / ({stage_times[stage - 1]}))"
                 lv_name = f"_dl{stage}_{identifier}"
                 self.namespace.namespace[f"__internal_dl{stage}_{identifier}"] = lv_name
                 self.stock_decls.append(
@@ -1936,13 +2142,15 @@ class JuliaSectionBuilder:
             self.aux_decls.append(
                 f"@variables {identifier}(t)[{self._range_str(dims)}]"
             )
-            eqs.append(f"[{identifier}[{idx_str_t}] ~ {prev_nd} for {for_clause}]...")
+            out_nd = f"_dl{order}_{identifier}[{idx_str_t}] .* ({order} / ({out_time}))"
+            eqs.append(f"[{identifier}[{idx_str_t}] ~ {out_nd} for {for_clause}]...")
             return eqs
 
         input_expr = visitor.visit(ast.input)
         delay_time_expr = visitor.visit(ast.delay_time)
         initial_expr = visitor.visit(ast.initial)
-        rate_expr = f"({order} / {delay_time_expr})"
+        stage_times, out_time = self._delay_stage_times(
+            identifier, ast, delay_time_expr, delay_time_expr, order, eqs)
         prev_outflow = input_expr
         for i in range(1, order + 1):
             lv_name = f"_dl{i}_{identifier}"
@@ -1951,14 +2159,44 @@ class JuliaSectionBuilder:
             self.u0_entries.append(
                 f"{lv_name} => {initial_expr} * {delay_time_expr} / {order}"
             )
+            rate_i = f"({order} / {stage_times[i - 1]})"
             eqs.append(
-                f"D({lv_name}) ~ ({prev_outflow} - {lv_name} * {rate_expr})"
+                f"D({lv_name}) ~ ({prev_outflow} - {lv_name} * {rate_i})"
             )
-            prev_outflow = f"{lv_name} * {rate_expr}"
+            prev_outflow = f"{lv_name} * {rate_i}"
 
         self.aux_decls.append(f"@variables {identifier}(t)")
-        eqs.append(f"{identifier} ~ {prev_outflow}")
+        eqs.append(f"{identifier} ~ _dl{order}_{identifier} * ({order} / {out_time})")
         return eqs
+
+    def _delay_stage_times(self, identifier, ast, delay_time_expr, u0_delay_expr,
+                           order, eqs, dims=None, idx=None, for_clause=None,
+                           ranges=None, idx_vars=None):
+        """Delay times of a DELAY N: one per stage, and one for the output.
+
+        As Python PySD (DelayN), when the delay time changes stage k uses the
+        delay time of k - 1 time steps ago, and the output the one of the
+        previous time step; for a constant delay time, or DELAY1/DELAY3, all
+        use the current one.  The past values are recorded at the model's ticks
+        (a fixed delay of the delay time); their equations are appended to *eqs*.
+        """
+        constant = self._try_eval_as_float(delay_time_expr) is not None
+        if not isinstance(ast, DelayNStructure) or constant:
+            return [delay_time_expr] * order, delay_time_expr
+        # the delay time recorded at every tick: k ticks ago is a fixed delay of it
+        in_name = f"_dlt_in_{identifier}"
+        self.namespace.namespace[f"__internal_dlt_in_{identifier}"] = in_name
+        key = self._tick_record(in_name)
+        at = f", {idx}" if dims else ""
+        if dims:
+            self.aux_decls.append(f"@variables {in_name}(t)[{self._range_str(dims)}]")
+            eqs.append(f"[{in_name}[{idx}] ~ {delay_time_expr} for {for_clause}]...")
+        else:
+            self.aux_decls.append(f"@variables {in_name}(t)")
+            eqs.append(f"{in_name} ~ {delay_time_expr}")
+        times = [delay_time_expr] + [
+            f"pysd_fixed_delay(PySDRecord(_ticks, {key}, {k}{at}), {u0_delay_expr}, t)" for k in range(1, max(order, 2))]
+        return times[:order], times[1]
 
     # ------------------------------------------------------------------
     # DELAY FIXED expansion
@@ -2004,8 +2242,18 @@ class JuliaSectionBuilder:
             # Functions that are zero at t=0
             if func_name in ("step", "ramp", "pulse", "pulse train"):
                 return 0.0
+            if func_name in _T0_MATH:
+                args = [self._eval_ast_at_t0(a) for a in node.arguments]
+                if any(v is None for v in args):
+                    return None
+                try:
+                    return float(_T0_MATH[func_name](*args))
+                except (TypeError, ValueError, ZeroDivisionError, OverflowError):
+                    return None
             return None
         if isinstance(node, ReferenceStructure):
+            if node.reference.lower() == "time":
+                return self._eval_ast_at_t0(ReferenceStructure("initial_time"))
             julia_id = self.namespace.get(node.reference)
             if julia_id is not None:
                 val = self._try_eval_as_float(julia_id)
@@ -2088,45 +2336,47 @@ class JuliaSectionBuilder:
         visitor: "JuliaASTVisitor",
         dims: Optional[List[Tuple[str, int]]] = None,
     ) -> List[str]:
-        """Expand DELAY FIXED into an exact N-stage Euler pipeline (ODE backend)
-        or a first-order ODE approximation (MTK backend / dynamic delay time).
+        """Expand DELAY FIXED: its input recorded at every tick of the model,
+        read N = round(delay_time / time_step) ticks later, exact with any
+        solver (``_expand_delay_fixed_ticks``).
 
-        For the ODE backend the pipeline is exact when using Euler integration:
-        each of the N = round(delay_time / time_step) stages performs one step of
-        delay via a first-order ODE with averaging_time = time_step.  With the
-        Euler solver, u[pipe_k](t+dt) = u[pipe_{k-1}](t), giving exact transport.
-
-        For the MTK backend (or when delay_time cannot be evaluated at translation
-        time) a single first-order ODE approximation is emitted instead.
+        When the delay time cannot be evaluated at translation time, a single
+        first-order ODE approximation is emitted instead, and run_model then
+        refuses other solvers than Euler steps of TIME STEP.
         """
         dims = dims or []
+        if dims:
+            # x[Dim1] = DELAY FIXED(y[Dim1], …): the arguments are read
+            # inside the loop over the variable's dimensions
+            visitor = self._nd_visitor(dims, self._idx_vars(len(dims)))
         input_expr = visitor.visit(ast.input)
         delay_time_expr = visitor.visit(ast.delay_time)
         initial_expr = visitor.visit(ast.initial)
 
-        # ---- Attempt N-stage pipeline (ODE backend, constant delay_time) ----
-        if self.backend == "ode":
-            ts_str = self.control_vals.get("time_step")
-            ts_val = float(ts_str) if ts_str is not None else None
-            if ts_val is None:
-                try:
-                    ts_val = float(ts_str or "1.0")
-                except (ValueError, TypeError):  # pragma: no cover  # ts_str is None → "1.0" always valid
-                    ts_val = None
-            dt_val = self._try_eval_as_float(delay_time_expr)
-            if dt_val is not None and ts_val is not None and ts_val > 0:
-                N = max(round(dt_val / ts_val + 1e-6), 1)
-                return self._expand_delay_fixed_pipeline(
-                    identifier, input_expr, initial_expr, N, dims
-                )
-            else:
-                warn(
-                    f"DELAY FIXED for '{identifier}': delay time '{delay_time_expr}' "
-                    "cannot be evaluated at translation time — "
-                    "falling back to first-order ODE approximation."
-                )
+        # ---- N-stage pipeline ----
+        # As Python PySD (DelayFixed), the number of stages comes from the delay
+        # time at the initial time; with Euler and dt = time_step the pipeline
+        # is exact.
+        ts_val = self._eval_ast_at_t0(ReferenceStructure("time_step"))
+        if ts_val is None:
+            ts_val = 1.0  # Vensim's default TIME STEP
+        dt_val = self._try_eval_as_float(delay_time_expr)
+        if dt_val is None:
+            dt_val = self._eval_ast_at_t0(ast.delay_time)
+        if dt_val is not None and ts_val is not None and ts_val > 0:
+            N = max(round(dt_val / ts_val + 1e-6), 1)
+            return self._expand_delay_fixed_ticks(
+                identifier, input_expr, initial_expr, N, dims or []
+            )
+        else:
+            warn(
+                f"DELAY FIXED for '{identifier}': delay time '{delay_time_expr}' "
+                "cannot be evaluated at translation time — "
+                "falling back to first-order ODE approximation."
+            )
 
-        # ---- MTK / fallback: single first-order ODE approximation ----
+        # ---- Fallback: single first-order ODE approximation ----
+        self._euler_only.append(f"DELAY FIXED ({identifier})")
         lv_name = f"_df_{identifier}"
         self.namespace.namespace[f"__internal_df_{identifier}"] = lv_name
 
@@ -2166,86 +2416,208 @@ class JuliaSectionBuilder:
             f"{identifier} ~ {lv_name}",
         ]
 
-    def _expand_delay_fixed_pipeline(
-        self,
-        identifier: str,
-        input_expr: str,
-        initial_expr: str,
-        N: int,
-        dims: Optional[List[Tuple[str, int]]] = None,
-    ) -> List[str]:
-        """Emit N pipeline stages for an exact DELAY FIXED with Euler integration.
+    # A switch on the time in an equation as written: STEP, PULSE, PULSE TRAIN
+    # or a comparison of the time.  The time itself, ``t``.
+    _SWITCH_RE = re.compile(
+        r"pysd_(?:step|pulse|pulse_train)\(|(?<![\w.:])t\s*(?:<=|>=|<|>|==|!=|≤|≥)"
+        r"|(?:<=|>=|<|>|==|!=|≤|≥)\s*t(?![\w(])")
+    _TIME_RE = re.compile(r"(?<![\w.:])t(?![\w(])")
 
-        With Euler solver and dt = time_step, each stage shifts a value by exactly
-        one time step, giving a total transport delay of N * time_step.
-        All stages are initialised to ``initial_expr``.
-        """
-        dims = dims or []
-        equations: List[str] = []
-        ts_expr = self.control_vals.get("time_step") or "time_step"
+    def _uses_ticks(self) -> bool:
+        """Whether the model stops at its ticks: it records fixed delays or
+        samples, or it switches on the time."""
+        return bool(self._tick_records) or self._time_switches or self._randoms
 
+    def _finish_ticks(self) -> None:
+        """After every equation is built: a model that switches on the time
+        stops at the ticks, and its equations see the time through
+        ``pysd_tick_time`` (a solver's step that ends at a tick sees the time
+        just before it, so a switch at a tick is exact).  Also the equations
+        written for Euler steps of TIME STEP."""
+        self._lift_randoms()
+        equations = [e for eqs, control in self.built_elements.values() if not control for e in eqs]
+        self._time_switches = any(self._SWITCH_RE.search(e) for e in equations)
+        if self._time_switches:          # (fixed delays and samples read the tick count)
+            for name, (eqs, control) in list(self.built_elements.items()):
+                if not control:
+                    self.built_elements[name] = (
+                        [self._TIME_RE.sub("pysd_tick_time(_ticks, t)", e) for e in eqs], control)
+        self._stepwise = self._scan_stepwise()
+
+    def _lift_randoms(self) -> None:
+        """The RANDOM calls the visitors queued (``_lift_random``): each a
+        variable of its own, a standard draw of PySD.jl's
+        (``pysd_tick_uniform``, ``_normal``, ``_exponential``: once per tick,
+        from the call's stream, the element and the tick, the last two
+        truncated) that the equation scales as Python PySD does.  It holds between ticks, and the draws
+        are the same in every run and with any solver.  The stream is the
+        call's number and its seed (a seed that isn't a number counts as 0)."""
+        for key, (name, func, args, subs) in enumerate(getattr(self.namespace, "pending_random", []), 1):
+            self._randoms = True
+            seed = args[-1] if func != "pysd_random_0_1" else "0"
+            try:
+                seed = int(float(seed))
+            except ValueError:
+                seed = 0
+            stream = key * 1_000_003 + seed
+            idx_vars = list(subs.values())
+            at = "".join(f", {i}" for i in idx_vars)
+
+            def draw(kind, *bounds):
+                return f"pysd_tick_{kind}(PySDRecord(_ticks, {stream}, 0{at}), {''.join(b + ', ' for b in bounds)}t)"
+            if func == "pysd_random_0_1":
+                expr = draw("uniform")
+            elif func == "pysd_random_uniform":
+                lo, hi = args[0], args[1]
+                expr = f"({lo} + ({hi} - {lo}) * {draw('uniform')})"
+            elif func == "pysd_random_normal":
+                # (min, max, mean, sd, seed): a normal truncated to [min, max], as
+                # Python PySD's (drawn again while outside)
+                lo, hi, mean, std = args[0], args[1], args[2], args[3]
+                a = f"pysd_xidz({lo} - {mean}, {std}, -Inf)"
+                b = f"pysd_xidz({hi} - {mean}, {std}, Inf)"
+                expr = f"({mean} + {std} * {draw('normal', a, b)})"
+            else:                                           # pysd_random_exponential
+                # (min, max, shift, stretch, seed): shift + stretch times an
+                # exponential, from at least min, truncated at max, as Python PySD's
+                lo, hi, shift, stretch = args[0], args[1], args[2], args[3]
+                loc = f"max({lo}, {shift})"
+                b = f"pysd_xidz({hi} - {loc}, {stretch}, Inf)"
+                expr = f"({loc} + {stretch} * {draw('exponential', b)})"
+            if subs:
+                dims = [(d, self._subs_sizes[d]) for d in subs]
+                idx = ", ".join(idx_vars)
+                self.aux_decls.append(f"@variables {name}(t)[{self._range_str(dims)}]")
+                eqs = [f"[{name}[{idx}] ~ {expr} for {self._for_clause(dims, idx_vars)}]..."]
+            else:
+                self.aux_decls.append(f"@variables {name}(t)")
+                eqs = [f"{name} ~ {expr}"]
+            self.built_elements[name] = (eqs, False)
+        self.namespace.__dict__["pending_random"] = []
+
+    def _scan_stepwise(self) -> Dict[str, List[str]]:
+        """The equations written for Euler steps of TIME STEP, which may mean
+        something else with another solver: TIME STEP used as a value
+        (``(target - x) / TIME STEP`` sets a stock in one step), the time tested
+        for equality (true for one Euler step, at one instant for another
+        solver), non-negative stocks (their outflow is cut to what empties
+        them in one step).  A time given to a function (``data(Time + TIME
+        STEP)``), a delay's or a smooth's time, and a SAMPLE IF TRUE's
+        condition (read at the ticks) are not."""
+        def norm(r):
+            return re.sub(r"[^a-z0-9]+", "_", str(r).lower()).strip("_")
+
+        def is_time(n):
+            return isinstance(n, ReferenceStructure) and norm(n.reference) == "time"
+
+        def has_time(n):
+            return is_time(n) or any(has_time(c) for c in _ast_children(n))
+
+        def time_arg(n):
+            return isinstance(n, ArithmeticStructure) and len(n.arguments) > 0 and \
+                is_time(n.arguments[0]) and set(n.operators) <= {"+", "-"}
+
+        def scan(n, found):
+            if isinstance(n, ReferenceStructure):
+                if norm(n.reference) == "time_step":
+                    found.add("dt")
+                return
+            if isinstance(n, LogicStructure) and has_time(n) and \
+                    any(op in ("=", "==", "<>", "!=") for op in n.operators):
+                found.add("equals")
+            if isinstance(n, SampleIfTrueStructure):        # its condition is read at the ticks
+                scan(n.input, found)
+                scan(n.initial, found)
+                return
+            if isinstance(n, CallStructure):
+                for a in n.arguments:
+                    if not time_arg(a):
+                        scan(a, found)
+                return
+            if isinstance(n, (list, tuple)):
+                for c in n:
+                    scan(c, found)
+                return
+            for field in getattr(n, "__dataclass_fields__", {}):
+                if "time" not in field:                     # a delay's or a smooth's time
+                    scan(getattr(n, field), found)
+
+        names: Dict[str, List[str]] = {"dt": [], "equals": [], "nonnegative": []}
+        for elem in self.abstract_elements:
+            if isinstance(elem, AbstractControlElement):
+                continue
+            ident = self.namespace.namespace.get(elem.name, elem.name)
+            found: Set[str] = set()
+            for comp in elem.components:
+                scan(comp.ast, found)
+                if isinstance(comp.ast, IntegStructure) and getattr(comp.ast, "non_negative", False):
+                    found.add("nonnegative")
+            for kind in ("dt", "equals", "nonnegative"):
+                if kind in found and ident not in names[kind]:
+                    names[kind].append(ident)
+        return {k: v for k, v in names.items() if v}
+
+    def _stepwise_guard(self) -> Tuple[str, str]:
+        """The warning run_model gives, once, when another solver than Euler
+        with steps of TIME STEP runs a model with equations written for Euler
+        steps (``_stepwise``): its definition, and the call."""
+        if not self._stepwise:
+            return "", ""
+        what = {"dt": "use TIME STEP as a value (a move or a rate per step)",
+                "equals": "test the time for equality (true for one Euler step, at one instant here)",
+                "nonnegative": "are non-negative stocks (their outflow is cut to what empties them in one step)"}
+        lines = []
+        for kind, names in self._stepwise.items():
+            shown = ", ".join(names[:8]) + (", …" if len(names) > 8 else "")
+            lines.append(f"  {len(names)} {what[kind]}: {shown}")
+        text = "\\n".join(l.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$") for l in lines)
+        definition = textwrap.dedent("""\
+            # Equations written for Euler steps of TIME STEP: with another solver they
+            # may mean something else, so it names them, once.
+            function _warn_stepwise(solver, dt)
+                nameof(typeof(solver)) === :Euler && isapprox(dt, time_step; rtol = 1e-9) && return
+                @warn "Equations written for Euler steps of TIME STEP, which may mean something " *
+                      "else with this solver (only Euler() with dt = time_step gives Vensim's " *
+                      "values); compare with smaller steps to see whether the results change:\\n" *
+                      "{TEXT}" maxlog = 1
+            end
+
+            """).replace("{TEXT}", text)
+        return definition, "    _warn_stepwise(solver, dt)\n"
+
+    def _tick_record(self, name: str) -> int:
+        """A record kept at the model's ticks: its key."""
+        self._tick_records.append(name)
+        return len(self._tick_records)
+
+    def _expand_delay_fixed_ticks(self, identifier, input_expr, initial_expr, N, dims):
+        """DELAY FIXED: its input is recorded at every tick of the model
+        (t0 + k * TIME STEP), and its value is the input N ticks before, as
+        Vensim, with any solver (PySD.jl's ``pysd_fixed_delay``).  The input is
+        a variable of its own, ``_df_in_<identifier>``, which ``_record_ticks!``
+        records."""
+        in_name = f"_df_in_{identifier}"
+        self.namespace.namespace[f"__internal_df_in_{identifier}"] = in_name
+        key = self._tick_record(in_name)
+        if not _is_number(initial_expr):
+            self._tick_delays.append(identifier)
         if dims:
-            ndim = len(dims)
-            idx_vars = self._idx_vars(ndim)
+            idx_vars = self._idx_vars(len(dims))
+            idx = ", ".join(idx_vars)
             for_clause = self._for_clause(dims, idx_vars)
-            idx_str_t = ", ".join(idx_vars)
-            ranges_list = [range(1, size + 1) for _, size in dims]
-
-            prev_expr_template = input_expr  # pipe_0 = input
-            for k in range(1, N + 1):
-                pipe_name = f"_df_pipe_{k}_{identifier}"
-                self.namespace.namespace[f"__internal_df_pipe_{k}_{identifier}"] = pipe_name
-                self.stock_decls.append(
-                    f"@variables {pipe_name}(t)[{self._range_str(dims)}]"
-                )
-                # Inline the initial_expr directly — it's already the Julia expression
-                for idx_combo in itertools.product(*ranges_list):
-                    expr_i = initial_expr
-                    for iv, idx in zip(idx_vars, idx_combo):
-                        expr_i = expr_i.replace(iv, str(idx))
-                    idx_s = ", ".join(str(v) for v in idx_combo)
-                    self.u0_entries.append(f"{pipe_name}[{idx_s}] => {expr_i}")
-
-                if k < N:
-                    # Intermediate stage: D(pipe_k) ~ (prev - pipe_k) / time_step
-                    equations.append(
-                        f"[D({pipe_name}[{idx_str_t}]) ~ "
-                        f"({prev_expr_template.replace(idx_str_t, idx_str_t)} - {pipe_name}[{idx_str_t}]) / ({ts_expr}) "
-                        f"for {for_clause}]..."
-                    )
-                else:
-                    # Last stage feeds the output identifier directly
-                    self.aux_decls.append(
-                        f"@variables {identifier}(t)[{self._range_str(dims)}]"
-                    )
-                    equations.append(
-                        f"[D({pipe_name}[{idx_str_t}]) ~ "
-                        f"({prev_expr_template} - {pipe_name}[{idx_str_t}]) / ({ts_expr}) "
-                        f"for {for_clause}]..."
-                    )
-                    equations.append(
-                        f"[{identifier}[{idx_str_t}] ~ {pipe_name}[{idx_str_t}] for {for_clause}]..."
-                    )
-
-                prev_expr_template = f"{pipe_name}[{idx_str_t}]"
-            return equations
-
-        # ---- Scalar case ----
-        prev_expr = input_expr
-        for k in range(1, N + 1):
-            pipe_name = f"_df_pipe_{k}_{identifier}"
-            self.namespace.namespace[f"__internal_df_pipe_{k}_{identifier}"] = pipe_name
-            self.stock_decls.append(f"@variables {pipe_name}(t)")
-            self.u0_entries.append(f"{pipe_name} => {initial_expr}")
-            equations.append(
-                f"D({pipe_name}) ~ ({prev_expr} - {pipe_name}) / ({ts_expr})"
-            )
-            prev_expr = pipe_name
-
-        # Output variable is the last pipeline stage
+            self.aux_decls.append(f"@variables {in_name}(t)[{self._range_str(dims)}]")
+            self.aux_decls.append(f"@variables {identifier}(t)[{self._range_str(dims)}]")
+            return [
+                f"[{in_name}[{idx}] ~ {input_expr} for {for_clause}]...",
+                f"[{identifier}[{idx}] ~ pysd_fixed_delay(PySDRecord(_ticks, {key}, {N}, {idx}), {initial_expr}, t) "
+                f"for {for_clause}]...",
+            ]
+        self.aux_decls.append(f"@variables {in_name}(t)")
         self.aux_decls.append(f"@variables {identifier}(t)")
-        equations.append(f"{identifier} ~ {prev_expr}")
-        return equations
+        return [
+            f"{in_name} ~ {input_expr}",
+            f"{identifier} ~ pysd_fixed_delay(PySDRecord(_ticks, {key}, {N}), {initial_expr}, t)",
+        ]
 
     # ------------------------------------------------------------------
     # Trend expansion
@@ -2256,52 +2628,16 @@ class JuliaSectionBuilder:
         identifier: str,
         ast,
         visitor: "JuliaASTVisitor",
+        dims: Optional[List[Tuple[str, int]]] = None,
     ) -> List[str]:
-        """Expand TREND(input, average_time, initial_trend) into an ODE.
+        """Expand TREND(input, average_time, initial_trend), as Python PySD
+        (``Trend``): a smooth level ``_sm`` with
 
-        Introduces a smooth level ``_sm_{identifier}`` that tracks the
-        exponential moving average of the input:
-
-            D(_sm) ~ (input - _sm) / average_time
-
-        Then the trend (fractional growth rate) is:
-
-            output ~ (input - _sm) / (average_time * _sm)
-
-        The smooth level is initialised so that at t=0 the output equals
-        ``initial_trend``:
-
-            _sm(0) = input(0) / (1 + initial_trend * average_time)
-
-        We use the simpler ``input(0)`` approximation (same as PySD's
-        Trend stateful initialisation) and rely on the model's initial
-        conditions to provide a consistent starting point.
+            _sm(0) = input / (1 + initial_trend * average_time)
+            D(_sm) = (input - _sm) / average_time
+            output = ZIDZ(input - _sm, average_time * |_sm|)
         """
-        input_expr = visitor.visit(ast.input)
-        avg_time_expr = visitor.visit(ast.average_time)
-        initial_trend_expr = visitor.visit(ast.initial_trend)
-
-        sm_name = f"_sm_{identifier}"
-        self.namespace.namespace[f"__internal_sm_{identifier}"] = sm_name
-        self.stock_decls.append(f"@variables {sm_name}(t)")
-        # u0: _sm = input / (1 + initial_trend * average_time)
-        # We approximate the initial input as the initial_trend expression;
-        # a better approximation requires evaluating the input at t0.
-        # Use the same formula as PySD: sm0 = input0 (the Trend stateful
-        # initialises its smooth to input/1 when initial_trend is given).
-        # We store the initial as a formula that Julia will evaluate at t=0.
-        self.u0_entries.append(
-            f"{sm_name} => {input_expr} / (1.0 + ({initial_trend_expr}) * ({avg_time_expr}))"
-        )
-
-        self.aux_decls.append(f"@variables {identifier}(t)")
-        return [
-            f"D({sm_name}) ~ ({input_expr} - {sm_name}) / ({avg_time_expr})",
-            (
-                f"{identifier} ~ ifelse(iszero({sm_name}), {initial_trend_expr}, "
-                f"({input_expr} - {sm_name}) / (({avg_time_expr}) * {sm_name}))"
-            ),
-        ]
+        return self._expand_trend_like(identifier, ast, visitor, dims, forecast=False)
 
     # ------------------------------------------------------------------
     # Forecast expansion
@@ -2312,36 +2648,53 @@ class JuliaSectionBuilder:
         identifier: str,
         ast,
         visitor: "JuliaASTVisitor",
+        dims: Optional[List[Tuple[str, int]]] = None,
     ) -> List[str]:
-        """Expand FORECAST(input, average_time, horizon) = input*(1 + TREND*horizon).
+        """Expand FORECAST(input, average_time, horizon, initial_trend), as
+        Python PySD (``Forecast``): the same smooth level as TREND, with
 
-        FORECAST internally computes a TREND and projects it forward by
-        *horizon*.  We expand it inline, introducing the same internal
-        smooth level as ``_expand_trend``.
+            _sm(0) = input / (1 + initial_trend)
+            output = input * (1 + ZIDZ(input - _sm, average_time * _sm) * horizon)
         """
-        input_expr = visitor.visit(ast.input)
-        avg_time_expr = visitor.visit(ast.average_time)
-        horizon_expr = visitor.visit(ast.horizon)
-        initial_trend_expr = visitor.visit(ast.initial_trend)
+        return self._expand_trend_like(identifier, ast, visitor, dims, forecast=True)
+
+    def _expand_trend_like(self, identifier, ast, visitor, dims, forecast: bool) -> List[str]:
+        """TREND and FORECAST, scalar or over any number of dimensions."""
+        dims = dims or []
+        idx = self._idx_vars(len(dims))
+        vis = self._nd_visitor(dims, idx) if dims else visitor
+        input_expr = vis.visit(ast.input)
+        avg_time_expr = vis.visit(ast.average_time)
+        initial_trend_expr = vis.visit(ast.initial_trend)
 
         sm_name = f"_sm_{identifier}"
         self.namespace.namespace[f"__internal_sm_{identifier}"] = sm_name
-        self.stock_decls.append(f"@variables {sm_name}(t)")
-        self.u0_entries.append(
-            f"{sm_name} => {input_expr} / (1.0 + ({initial_trend_expr}) * ({avg_time_expr}))"
-        )
+        self.needed_helpers.add("pysd_zidz")
+        cell = ", ".join(idx)
+        sm = f"{sm_name}[{cell}]" if dims else sm_name
+        if forecast:
+            start = f"{input_expr} / (1.0 + ({initial_trend_expr}))"
+            out = (f"{input_expr} * (1.0 + pysd_zidz({input_expr} - {sm}, "
+                   f"({avg_time_expr}) * {sm}) * ({vis.visit(ast.horizon)}))")
+        else:
+            start = f"{input_expr} / (1.0 + ({initial_trend_expr}) * ({avg_time_expr}))"
+            out = f"pysd_zidz({input_expr} - {sm}, ({avg_time_expr}) * abs({sm}))"
+        rate = f"({input_expr} - {sm}) / ({avg_time_expr})"
 
-        # trend = (input - sm) / (avg_time * sm)
-        # forecast = input * (1 + trend * horizon)
-        self.aux_decls.append(f"@variables {identifier}(t)")
+        if not dims:
+            self.stock_decls.append(f"@variables {sm_name}(t)")
+            self.u0_entries.append(f"{sm_name} => {start}")
+            self.aux_decls.append(f"@variables {identifier}(t)")
+            return [f"D({sm_name}) ~ {rate}", f"{identifier} ~ {out}"]
+
+        for_clause = self._for_clause(dims, idx)
+        self.stock_decls.append(f"@variables {sm_name}(t)[{self._range_str(dims)}]")
+        for index, start_i in self._nd_cells(dims, idx, start):
+            self.u0_entries.append(f"{sm_name}[{index}] => {start_i}")
+        self.aux_decls.append(f"@variables {identifier}(t)[{self._range_str(dims)}]")
         return [
-            f"D({sm_name}) ~ ({input_expr} - {sm_name}) / ({avg_time_expr})",
-            (
-                f"{identifier} ~ {input_expr} * (1.0 + "
-                f"ifelse(iszero({sm_name}), {initial_trend_expr}, "
-                f"({input_expr} - {sm_name}) / (({avg_time_expr}) * {sm_name})) "
-                f"* ({horizon_expr}))"
-            ),
+            f"[D({sm}) ~ {rate} for {for_clause}]...",
+            f"[{identifier}[{cell}] ~ {out} for {for_clause}]...",
         ]
 
     # ------------------------------------------------------------------
@@ -2378,52 +2731,23 @@ class JuliaSectionBuilder:
         which is exact (one-step snap to input).
         """
         dims = dims or []
-        st_name = f"_sit_{identifier}"
-        self.namespace.namespace[f"__internal_sit_{identifier}"] = st_name
-
-        ts_val = self.control_vals.get("time_step")
-        ts_expr = ts_val if ts_val is not None else "time_step"
-
+        # its value is recorded at every tick of the model, and held in
+        # between, as Vensim, with any solver (PySD.jl's pysd_sampled)
+        key = self._tick_record(identifier)
         if dims:
             idx_vars = self._idx_vars(len(dims))
             vnd = self._nd_visitor(dims, idx_vars)
-            condition_nd = vnd.visit(ast.condition)
-            input_nd = vnd.visit(ast.input)
-            initial_nd = vnd.visit(ast.initial)
-            idx_str_t = ", ".join(idx_vars)
-            for_clause = self._for_clause(dims, idx_vars)
-            ranges_list = [range(1, size + 1) for _, size in dims]
-
-            self.stock_decls.append(
-                f"@variables {st_name}(t)[{self._range_str(dims)}]"
-            )
-            for idx_combo in itertools.product(*ranges_list):
-                expr_i = initial_nd
-                for iv, idx in zip(idx_vars, idx_combo):
-                    expr_i = expr_i.replace(iv, str(idx))
-                idx_s = ", ".join(str(v) for v in idx_combo)
-                self.u0_entries.append(f"{st_name}[{idx_s}] => {expr_i}")
-            self.aux_decls.append(
-                f"@variables {identifier}(t)[{self._range_str(dims)}]"
-            )
+            idx = ", ".join(idx_vars)
+            self.aux_decls.append(f"@variables {identifier}(t)[{self._range_str(dims)}]")
             return [
-                f"[D({st_name}[{idx_str_t}]) ~ pysd_ifelse({condition_nd} > 0.5, "
-                f"({input_nd} - {st_name}[{idx_str_t}]) / ({ts_expr}), 0.0) "
-                f"for {for_clause}]...",
-                f"[{identifier}[{idx_str_t}] ~ pysd_ifelse({condition_nd} > 0.5, "
-                f"{input_nd}, {st_name}[{idx_str_t}]) for {for_clause}]...",
+                f"[{identifier}[{idx}] ~ pysd_sampled(PySDRecord(_ticks, {key}, 0, {idx}), "
+                f"{vnd.visit(ast.condition)}, {vnd.visit(ast.input)}, {vnd.visit(ast.initial)}, t) "
+                f"for {self._for_clause(dims, idx_vars)}]...",
             ]
-
-        condition_expr = visitor.visit(ast.condition)
-        input_expr = visitor.visit(ast.input)
-        initial_expr = visitor.visit(ast.initial)
-        self.stock_decls.append(f"@variables {st_name}(t)")
-        self.u0_entries.append(f"{st_name} => {initial_expr}")
         self.aux_decls.append(f"@variables {identifier}(t)")
         return [
-            f"D({st_name}) ~ pysd_ifelse({condition_expr} > 0.5, "
-            f"({input_expr} - {st_name}) / ({ts_expr}), 0.0)",
-            f"{identifier} ~ pysd_ifelse({condition_expr} > 0.5, {input_expr}, {st_name})",
+            f"{identifier} ~ pysd_sampled(PySDRecord(_ticks, {key}, 0), {visitor.visit(ast.condition)}, "
+            f"{visitor.visit(ast.input)}, {visitor.visit(ast.initial)}, t)",
         ]
 
     # ------------------------------------------------------------------
@@ -2435,34 +2759,75 @@ class JuliaSectionBuilder:
         identifier: str,
         ast,
         visitor: "JuliaASTVisitor",
+        dims: Optional[List[Tuple[str, int]]] = None,
     ) -> List[str]:
         """Emit PySD.jl allocation helper calls.
 
         ALLOCATE BY PRIORITY → pysd_allocate_by_priority(request, priority, width, supply)
         ALLOCATE AVAILABLE   → pysd_allocate_available(request, pp, avail)
 
-        Both helpers implement the exact Vensim algorithm (not proportional
-        approximation).  They work on concrete Julia vectors at solve time and
-        are compatible with the ODE backend.
+        As in Python PySD, the allocation is along the last dimension: the
+        request (and priority) are vectors along their last subscript, and
+        the priority profiles of ALLOCATE AVAILABLE a matrix (the allocation
+        dimension by the profile, its last subscript).  Each cell of the
+        result takes its element of the allocation with the last loop index;
+        the other subscripts select which allocation it belongs to.
         """
-        self.aux_decls.append(f"@variables {identifier}(t)")
-        if isinstance(ast, AllocateAvailableStructure):
-            request_expr = visitor.visit(ast.request)
-            pp_expr = visitor.visit(ast.pp)
-            avail_expr = visitor.visit(ast.avail)
-            rhs = f"pysd_allocate_available({request_expr}, {pp_expr}, {avail_expr})"
-        else:
-            # AllocateByPriorityStructure
-            request_expr = visitor.visit(ast.request)
-            priority_expr = visitor.visit(ast.priority)
-            width_expr = visitor.visit(ast.width)
-            supply_expr = visitor.visit(ast.supply)
-            rhs = (
-                f"pysd_allocate_by_priority("
-                f"{request_expr}, {priority_expr}, {width_expr}, {supply_expr})"
-            )
+        dims = dims or []
+        if not dims:
+            self.aux_decls.append(f"@variables {identifier}(t)")
+            if isinstance(ast, AllocateAvailableStructure):
+                rhs = (f"pysd_allocate_available({visitor.visit(ast.request)}, "
+                       f"{visitor.visit(ast.pp)}, {visitor.visit(ast.avail)})")
+            else:
+                rhs = (f"pysd_allocate_by_priority({visitor.visit(ast.request)}, "
+                       f"{visitor.visit(ast.priority)}, {visitor.visit(ast.width)}, "
+                       f"{visitor.visit(ast.supply)})")
+            return [f"{identifier} ~ {rhs}"]
 
-        return [f"{identifier} ~ {rhs}"]
+        idx = self._idx_vars(len(dims))
+        vnd = self._nd_visitor(dims, idx)
+        last_dim = dims[-1][0]
+        n = self._jl_n(last_dim)
+
+        def subs_of(arg) -> tuple:
+            if isinstance(arg, ReferenceStructure) and arg.subscripts is not None:
+                return tuple(arg.subscripts.subscripts)
+            return ()
+
+        def vector(arg) -> str:
+            s = subs_of(arg)
+            last = s[-1] if s else last_dim
+            return f"[{vnd.bound_visit(arg, {last: '_v'})} for _v in 1:{n}]"
+
+        if isinstance(ast, AllocateAvailableStructure):
+            s = subs_of(ast.pp)
+            profile = s[-1] if s else None
+            along = s[-2] if len(s) >= 2 else last_dim
+            if profile:
+                # Vensim writes the profile as its first element (pp[branch,
+                # ptype] with pprofile: ptype, ppriority, pwidth, pextra): the
+                # profile dimension is that element's range, by size since it
+                # may have no N_ constant
+                if profile not in self._subs_elems and profile in self._elem_to_range:
+                    profile_range = self._elem_to_range[profile]
+                else:
+                    profile_range = profile
+                n_profile = len(self._subs_elems.get(profile_range, [])) or self._jl_n(profile_range)
+                pp = (f"[{vnd.bound_visit(ast.pp, {along: '_v', profile: '_p'})} "
+                      f"for _v in 1:{n}, _p in 1:{n_profile}]")
+            else:
+                pp = vnd.visit(ast.pp)
+            self._mtk_allocate.add("available")
+            rhs = (f"_allocate_available({vector(ast.request)}, {pp}, "
+                   f"{vnd.visit(ast.avail)}, {idx[-1]})")
+        else:
+            self._mtk_allocate.add("by_priority")
+            rhs = (f"_allocate_by_priority({vector(ast.request)}, "
+                   f"{vector(ast.priority)}, {vnd.visit(ast.width)}, "
+                   f"{vnd.visit(ast.supply)}, {idx[-1]})")
+        self.aux_decls.append(f"@variables {identifier}(t)[{self._range_str(dims)}]")
+        return [f"[{identifier}[{', '.join(idx)}] ~ {rhs} for {self._for_clause(dims, idx)}]..."]
 
     # ------------------------------------------------------------------
     # DataStructure (tab-file DATA variable) processing
@@ -2490,12 +2855,15 @@ class JuliaSectionBuilder:
         if ndim == 0:
             # Scalar DATA variable
             self._tab_data_entries.append((identifier, real_name, method_sym, []))
+            self.aux_decls.append(f"@variables {identifier}(t)")
             key = identifier
             return [f"{identifier} ~ _tab_val(\"{key}\", t)"]
 
         # Subscripted: collect element labels per dimension
         dim_names = list(comp_dims.keys())
         dim_elems = [comp_dims[d] for d in dim_names]  # list of label lists
+        self.aux_decls.append(
+            f"@variables {identifier}(t)[{', '.join(f'1:{len(e)}' for e in dim_elems)}]")
 
         self._tab_data_entries.append((identifier, real_name, method_sym, dim_elems))
 
@@ -2583,15 +2951,14 @@ class JuliaSectionBuilder:
                 lkp = idx_to_lkp.get(i)
                 itp_name = f"{identifier}_{i}_itp"
                 if lkp is not None:
-                    const_decl, _, _ = lookup_interpolation_code(
+                    const_decl, _, _ = self._interpolation_code(
                         f"{identifier}_{i}", lkp.x, lkp.y, lkp.type
                     )
                     self.lookup_const_decls.append(const_decl)
                 else:
                     self.lookup_const_decls.append(
-                        f"const {itp_name} = LinearInterpolation([0.0], [0.0];"
-                        " extrapolation_left=ExtrapolationType.Constant,"
-                        " extrapolation_right=ExtrapolationType.Constant)"
+                        # (an element with no definition: NaN, as Python PySD)
+                        f"const {itp_name} = _ -> NaN"
                     )
                 itp_names.append(itp_name)
             arr_name = f"{identifier}_itps"
@@ -2624,15 +2991,13 @@ class JuliaSectionBuilder:
                     lkp = idx_to_lkp2d.get((i, j))
                     itp_name = f"{identifier}_{i}_{j}_itp"
                     if lkp is not None:
-                        const_decl, _, _ = lookup_interpolation_code(
+                        const_decl, _, _ = self._interpolation_code(
                             f"{identifier}_{i}_{j}", lkp.x, lkp.y, lkp.type
                         )
                         self.lookup_const_decls.append(const_decl)
                     else:
                         self.lookup_const_decls.append(
-                            f"const {itp_name} = LinearInterpolation([0.0], [0.0];"
-                            " extrapolation_left=ExtrapolationType.Constant,"
-                            " extrapolation_right=ExtrapolationType.Constant)"
+                            f"const {itp_name} = _ -> NaN"
                         )
                     row_itp_names.append(itp_name)
                 row_lists.append("[" + ", ".join(row_itp_names) + "]")
@@ -2660,7 +3025,7 @@ class JuliaSectionBuilder:
             all_itp_names: List[str] = []
             for k, (idxs, lkp) in enumerate(comp_entries, 1):
                 itp_name = f"{identifier}_{k}_itp"
-                const_decl, _, _ = lookup_interpolation_code(
+                const_decl, _, _ = self._interpolation_code(
                     f"{identifier}_{k}", lkp.x, lkp.y, lkp.type
                 )
                 self.lookup_const_decls.append(const_decl)
@@ -2724,7 +3089,8 @@ class JuliaSectionBuilder:
             file_expr = f'joinpath(@__DIR__, "{ast0.file}")'
             self.lookup_const_decls.append(
                 f"const {identifier}_fns = pysd_xlsx_build_lookup_dispatch("
-                f'{file_expr}, "{ast0.tab}", "{ast0.x_row_or_col}", "{ast0.cell}")'
+                f'{file_expr}, "{ast0.tab}", "{ast0.x_row_or_col}", "{ast0.cell}"'
+                f"{self._dispatch_n(comp0)})"
             )
             self.lookup_func_decls.append(
                 f"{identifier}(i, x) = {identifier}_fns[i](x)"
@@ -2739,10 +3105,9 @@ class JuliaSectionBuilder:
         if self.data_format != "json" and len(elem.components) > 1:
             ast0 = elem.components[0].ast
             file_expr = f'joinpath(@__DIR__, "{ast0.file}")'
-            y_names = []
-            for comp in elem.components:
-                if isinstance(comp.ast, GetLookupsStructure):
-                    y_names.append(comp.ast.cell)
+            y_comps = [comp for comp in elem.components
+                       if isinstance(comp.ast, GetLookupsStructure)]
+            y_names = [comp.ast.cell for comp in y_comps]
             if y_names:
                 # Each component may produce a 1D or 2D lookup.
                 # Use pysd_xlsx_build_lookup_dispatch per component to get
@@ -2752,7 +3117,8 @@ class JuliaSectionBuilder:
                     sub_name = f"{identifier}_{k + 1}"
                     self.lookup_const_decls.append(
                         f"const {sub_name}_fns = pysd_xlsx_build_lookup_dispatch("
-                        f'{file_expr}, "{ast0.tab}", "{ast0.x_row_or_col}", "{y_name}")'
+                        f'{file_expr}, "{ast0.tab}", "{ast0.x_row_or_col}", "{y_name}"'
+                        f"{self._dispatch_n(y_comps[k])})"
                     )
                     sub_dispatch_names.append(f"{sub_name}_fns")
 
@@ -2829,17 +3195,12 @@ class JuliaSectionBuilder:
             # For scalar lookups, data has shape (n_points,)
             if arr.ndim == 1:
                 ys = tuple(float(y) for y in arr)
-                const_decl, func_decl, reg_decl = lookup_interpolation_code(
+                const_decl, func_decl, reg_decl = self._interpolation_code(
                     identifier, xs, ys, "interpolate"
                 )
                 self.lookup_const_decls.append(const_decl)
                 self.lookup_func_decls.append(func_decl)
                 self.lookup_register_decls.append(reg_decl)
-                if self.data_format == "json":
-                    self._json_data["lookups"][identifier] = {
-                        "x": list(xs), "y": list(ys),
-                        "interp_type": "interpolate", "subscripts": [],
-                    }
                 return []
             elif arr.ndim == 2:
                 # 2D: shape (n_points, n_subs).
@@ -2851,7 +3212,7 @@ class JuliaSectionBuilder:
                 for k in range(n_subs):
                     col_ys = tuple(float(y) for y in arr[:, k])
                     sub_name = f"{identifier}_{k + 1}"
-                    const_decl, func_decl, reg_decl = lookup_interpolation_code(
+                    const_decl, func_decl, reg_decl = self._interpolation_code(
                         sub_name, xs, col_ys, "interpolate"
                     )
                     self.lookup_const_decls.append(const_decl)
@@ -2863,7 +3224,8 @@ class JuliaSectionBuilder:
                 # const identifier_fns = [identifier_1, identifier_2, ...]
                 # identifier(i, x) = identifier_fns[i](x)
                 fn_list = ", ".join(sub_func_names)
-                self.lookup_const_decls.append(
+                # after the functions it lists
+                self.lookup_func_decls.append(
                     f"const {identifier}_fns = [{fn_list}]"
                 )
                 self.lookup_func_decls.append(
@@ -2872,14 +3234,6 @@ class JuliaSectionBuilder:
                 self.lookup_register_decls.append(
                     f"@register_symbolic {identifier}(i::Integer, x::Real)"
                 )
-                if self.data_format == "json":
-                    for k in range(n_subs):
-                        sub_name = f"{identifier}_{k + 1}"
-                        col_ys = tuple(float(y) for y in arr[:, k])
-                        self._json_data["lookups"][sub_name] = {
-                            "x": list(xs), "y": list(col_ys),
-                            "interp_type": "interpolate", "subscripts": [],
-                        }
                 return []
             elif arr.ndim == 3:
                 # 3D: shape (n_points, n_dim1, n_dim2).
@@ -2891,21 +3245,17 @@ class JuliaSectionBuilder:
                     for j in range(n_dim2):
                         col_ys = tuple(float(y) for y in arr[:, i, j])
                         sub_name = f"{identifier}_{i + 1}_{j + 1}"
-                        const_decl, func_decl, reg_decl = lookup_interpolation_code(
+                        const_decl, func_decl, reg_decl = self._interpolation_code(
                             sub_name, xs, col_ys, "interpolate"
                         )
                         self.lookup_const_decls.append(const_decl)
                         self.lookup_func_decls.append(func_decl)
                         self.lookup_register_decls.append(reg_decl)
-                        if self.data_format == "json":
-                            self._json_data["lookups"][sub_name] = {
-                                "x": list(xs), "y": list(col_ys),
-                                "interp_type": "interpolate", "subscripts": [],
-                            }
                         row.append(sub_name)
                     rows.append(row)
                 inner = ", ".join("[" + ", ".join(r) + "]" for r in rows)
-                self.lookup_const_decls.append(
+                # after the functions it lists
+                self.lookup_func_decls.append(
                     f"const {identifier}_fns = [{inner}]"
                 )
                 self.lookup_func_decls.append(
@@ -2922,7 +3272,7 @@ class JuliaSectionBuilder:
                     "are supported. Emitting flattened first-column lookup as approximation."
                 )
                 ys = tuple(float(y) for y in arr.reshape(arr.shape[0], -1)[:, 0])
-                const_decl, func_decl, reg_decl = lookup_interpolation_code(
+                const_decl, func_decl, reg_decl = self._interpolation_code(
                     identifier, xs, ys, "interpolate"
                 )
                 self.lookup_const_decls.append(const_decl)
@@ -2941,6 +3291,69 @@ class JuliaSectionBuilder:
     # ------------------------------------------------------------------
     # GET DATA processing
     # ------------------------------------------------------------------
+
+    def _place_data_parts_1d(self, identifier: str, data_comps, names) -> Optional[List[str]]:
+        """Data defined one element at a time (``x[a1]``, ``x[a3]``, ``x[a2]``,
+        in any order): each part's series
+        at its element's position in the variable's range, which is how the
+        equations index it, whatever the order of the definitions.  Elements
+        with no definition give NaN."""
+        subs = [list(dc.subscripts[0]) for dc in data_comps]
+        if any(len(s) != 1 or s[0] not in self._elem_to_range for s in subs):
+            return None
+        labels = [s[0] for s in subs]
+        dim = (self._var_dims.get(identifier) or [None])[0]
+        if dim not in self._subs_elems:
+            dim = self._infer_parent_range(labels)
+        elems = self._subs_elems.get(dim, []) if dim else []
+        if not elems or any(lb not in elems for lb in labels):
+            return None
+        placed = ["[_ -> NaN]"] * len(elems)
+        for lb, name in zip(labels, names):
+            placed[elems.index(lb)] = name
+        return placed
+
+    def _keyed_dispatch(self, identifier: str, data_comps) -> Optional[tuple]:
+        """Index the data definitions of a variable by the elements they fix.
+
+        For revenue3[A, X, company] = GET DIRECT DATA(…), revenue3[B, X,
+        company] = …: each definition fixes some subscripts to one element
+        and leaves at most one as a range (read from the columns of its
+        data), at the same position in every definition.  Returns the
+        indices each definition fixes (in the variable's dimensions), the
+        number of subscripts and the position of the range (or None), or
+        None when the definitions do not have that shape.
+        """
+        subs_lists = [list(dc.subscripts[0]) for dc in data_comps]
+        n_pos = len(subs_lists[0])
+        if n_pos < 2 or any(len(s) != n_pos for s in subs_lists):
+            return None
+        dims = list(self._var_dims.get(identifier) or [])
+        if len(dims) != n_pos:
+            dims = []
+            for p in range(n_pos):
+                ranges = [s[p] for s in subs_lists if s[p] in self._subs_elems]
+                dims.append(ranges[0] if ranges else self._elem_to_range.get(subs_lists[0][p]))
+        range_pos = None
+        keys = []
+        for subs in subs_lists:
+            rp = [p for p, s in enumerate(subs) if s in self._subs_elems]
+            if len(rp) > 1 or (rp and range_pos is not None and rp[0] != range_pos):
+                return None
+            if rp:
+                range_pos = rp[0]
+            key = []
+            for p, s in enumerate(subs):
+                if p == range_pos:
+                    continue
+                elems = self._subs_elems.get(dims[p], []) if dims[p] else []
+                if s not in elems:
+                    return None
+                key.append(elems.index(s) + 1)
+            keys.append(tuple(key))
+        if len(set(keys)) != len(keys):
+            return None
+        return keys, n_pos, range_pos
 
     def _process_get_data(
         self,
@@ -2997,7 +3410,8 @@ class JuliaSectionBuilder:
             file_expr = f'joinpath(@__DIR__, "{ast0.file}")'
             self.lookup_const_decls.append(
                 f"const {identifier}_fns = pysd_xlsx_build_lookup_dispatch("
-                f'{file_expr}, "{ast0.tab}", "{ast0.time_row_or_col}", "{ast0.cell}")'
+                f'{file_expr}, "{ast0.tab}", "{ast0.time_row_or_col}", "{ast0.cell}"'
+                f"{self._dispatch_n(comp0)})"
             )
             self.lookup_func_decls.append(
                 f"{identifier}(i, x) = {identifier}_fns[i](x)"
@@ -3016,15 +3430,38 @@ class JuliaSectionBuilder:
                 sub_name = f"{identifier}_{k + 1}"
                 self.lookup_const_decls.append(
                     f"const {sub_name}_fns = pysd_xlsx_build_lookup_dispatch("
-                    f'{file_expr}, "{dc.ast.tab}", "{dc.ast.time_row_or_col}", "{dc.ast.cell}")'
+                    f'{file_expr}, "{dc.ast.tab}", "{dc.ast.time_row_or_col}", "{dc.ast.cell}"'
+                    f"{self._dispatch_n(dc)})"
                 )
                 sub_dispatch_names.append(f"{sub_name}_fns")
 
-            fn_list = ", ".join(sub_dispatch_names)
+            keyed = self._keyed_dispatch(identifier, data_comps)
+            if keyed is not None:
+                entries, n_pos, range_pos = keyed
+                args = [f"a{p + 1}" for p in range(n_pos)]
+                key = ", ".join(a for p, a in enumerate(args) if p != range_pos)
+                series = args[range_pos] if range_pos is not None else "1"
+                pairs = ", ".join(
+                    f"({', '.join(map(str, k))},) => {name}"
+                    for k, name in zip(entries, sub_dispatch_names)
+                )
+                self.lookup_const_decls.append(f"const {identifier}_fns = Dict({pairs})")
+                self.lookup_func_decls.append(
+                    f"{identifier}({', '.join(args)}, x) = {identifier}_fns[({key},)][{series}](x)"
+                )
+                self.lookup_register_decls.append(
+                    f"@register_symbolic {identifier}("
+                    + ", ".join(f"{a}::Integer" for a in args) + ", x::Real)"
+                )
+                self.lookup_identifiers.add(identifier)
+                return []
+
+            n_sub_dims = len(self._comp_coords(data_comps[0]))
+            placed = self._place_data_parts_1d(identifier, data_comps, sub_dispatch_names)
+            fn_list = ", ".join(placed or sub_dispatch_names)
             self.lookup_const_decls.append(
                 f"const {identifier}_fns = [{fn_list}]"
             )
-            n_sub_dims = len(self._comp_coords(data_comps[0]))
             if n_sub_dims >= 2:
                 self.lookup_func_decls.append(
                     f"{identifier}(i, j, x) = (i <= length({identifier}_fns) && j <= length({identifier}_fns[i])) ? {identifier}_fns[i][j](x) : {identifier}_fns[j][i](x)"
@@ -3069,7 +3506,8 @@ class JuliaSectionBuilder:
                 tab=ast0.tab,
                 time_row_or_col=ast0.time_row_or_col,
                 cell=ast0.cell,
-                interp="interpolate",  # always interpolate when reading at translate time
+                # missing values filled with the variable's method, as Python PySD
+                interp=getattr(comp, "keyword", None) or "interpolate",
                 coords=coords0,
                 root=self.root,
                 final_coords=final_coords,
@@ -3079,7 +3517,8 @@ class JuliaSectionBuilder:
             for c in data_comps[1:]:
                 ai = c.ast
                 comp_coords = self._comp_coords_split(c, split_ranges)
-                ext.add(ai.file, ai.tab, ai.time_row_or_col, ai.cell, "interpolate", comp_coords)
+                ext.add(ai.file, ai.tab, ai.time_row_or_col, ai.cell,
+                        getattr(c, "keyword", None) or "interpolate", comp_coords)
 
             ext.initialize()
 
@@ -3099,17 +3538,12 @@ class JuliaSectionBuilder:
 
             if arr.ndim == 1:
                 ys = tuple(float(y) for y in arr)
-                const_decl, func_decl, reg_decl = lookup_interpolation_code(
-                    identifier, xs, ys, julia_itp
+                const_decl, func_decl, reg_decl = self._interpolation_code(
+                    identifier, xs, ys, julia_itp, kind="data"
                 )
                 self.lookup_const_decls.append(const_decl)
                 self.lookup_func_decls.append(func_decl)
                 self.lookup_register_decls.append(reg_decl)
-                if self.data_format == "json":
-                    self._json_data["data"][identifier] = {
-                        "time": list(xs), "values": list(ys),
-                        "interp_type": julia_itp, "subscripts": [],
-                    }
                 return []
             elif arr.ndim == 2:
                 # Subscripted time-series: shape (n_time, n_subs)
@@ -3118,21 +3552,17 @@ class JuliaSectionBuilder:
                 for k in range(n_subs):
                     col_ys = tuple(float(y) for y in arr[:, k])
                     sub_name = f"{identifier}_{k + 1}"
-                    const_decl, func_decl, reg_decl = lookup_interpolation_code(
-                        sub_name, xs, col_ys, julia_itp
+                    const_decl, func_decl, reg_decl = self._interpolation_code(
+                        sub_name, xs, col_ys, julia_itp, kind="data"
                     )
                     self.lookup_const_decls.append(const_decl)
                     self.lookup_func_decls.append(func_decl)
                     self.lookup_register_decls.append(reg_decl)
-                    if self.data_format == "json":
-                        self._json_data["data"][sub_name] = {
-                            "time": list(xs), "values": list(col_ys),
-                            "interp_type": julia_itp, "subscripts": [],
-                        }
                     sub_func_names.append(sub_name)
 
                 fn_list = ", ".join(sub_func_names)
-                self.lookup_const_decls.append(
+                # after the functions it lists
+                self.lookup_func_decls.append(
                     f"const {identifier}_fns = [{fn_list}]"
                 )
                 self.lookup_func_decls.append(
@@ -3151,21 +3581,17 @@ class JuliaSectionBuilder:
                     for j in range(n_dim2):
                         col_ys = tuple(float(y) for y in arr[:, i, j])
                         sub_name = f"{identifier}_{i + 1}_{j + 1}"
-                        const_decl, func_decl, reg_decl = lookup_interpolation_code(
-                            sub_name, xs, col_ys, julia_itp
+                        const_decl, func_decl, reg_decl = self._interpolation_code(
+                            sub_name, xs, col_ys, julia_itp, kind="data"
                         )
                         self.lookup_const_decls.append(const_decl)
                         self.lookup_func_decls.append(func_decl)
                         self.lookup_register_decls.append(reg_decl)
-                        if self.data_format == "json":
-                            self._json_data["data"][sub_name] = {
-                                "time": list(xs), "values": list(col_ys),
-                                "interp_type": julia_itp, "subscripts": [],
-                            }
                         row.append(sub_name)
                     rows.append(row)
                 inner = ", ".join("[" + ", ".join(r) + "]" for r in rows)
-                self.lookup_const_decls.append(
+                # after the functions it lists
+                self.lookup_func_decls.append(
                     f"const {identifier}_fns = [{inner}]"
                 )
                 self.lookup_func_decls.append(
@@ -3220,7 +3646,7 @@ class JuliaSectionBuilder:
             v = JuliaASTVisitor(
                 self.namespace, self.inline_registry, self.needed_helpers,
                 subs_sizes=self._subs_sizes, root=self.root,
-                macro_names=self._known_macro_names,
+                macro_names=self._known_macro_names, symbolic=True,
             )
             init_expr = v.visit(inner_ast)
             self.stock_decls.append(f"@variables {identifier}(t)")
@@ -3358,7 +3784,8 @@ class JuliaSectionBuilder:
         if len(elem.components) == 1 and isinstance(ast0, GetConstantsStructure):
             cell = ast0.cell
             transpose = cell.endswith('*')
-            clean_cell = cell.rstrip('*')
+            clean_cell = _cell_block(
+                cell.rstrip('*'), self._comp_coords(comp0), transpose)
             file_expr = f'joinpath(@__DIR__, "{ast0.file}")'
             kw_parts = []
             if transpose:
@@ -3369,73 +3796,70 @@ class JuliaSectionBuilder:
                 f'"{ast0.tab}", "{clean_cell}"{kw})'
             )
 
-        # ----- Multi-component with 2D+ subscripts: fall back to baked-in -----
-        comp0_coords = self._comp_coords(elem.components[0])
-        if len(comp0_coords) >= 2 and len(elem.components) > 1:
-            return self._read_get_constants_baked(elem, identifier)
+        # ----- Multi-component 1-D: each definition at its own elements -----
+        # var2[t2] = GET DIRECT CONSTANTS(…), var2[t3] = …, var2[subdim] = …:
+        # the definitions are written in any order, so each one is assigned
+        # to the positions of its elements in the variable's range.
+        placed = self._placed_constants_1d(elem)
+        if placed is not None:
+            return placed
 
-        # ----- Multi-component: emit single pysd_xlsx_read_constant with vector -----
-        # Build a Julia vector literal of specs: strings for range names,
-        # vectors for literal values.
-        specs = []
-        file_expr = None
-        tab = None
-        transpose = False
+        # ----- Other parts (several subscripts, the JSON data format): read
+        # now, each value at its elements -----
+        return self._read_get_constants_baked(elem, identifier)
+
+    def _placed_constants_1d(self, elem: AbstractElement) -> Optional[str]:
+        """A 1-D constant defined in parts, as a ``let`` block that fills
+        each part's positions (None if the definitions are not 1-D parts of
+        one range, or the JSON data format is used)."""
+        if self.data_format == "json" or len(elem.components) < 2:
+            return None
+        parts = []
+        covered: List[str] = []
         for comp in elem.components:
+            coords = self._comp_coords(comp)
+            if len(coords) != 1:
+                return None
+            elems = list(next(iter(coords.values())))
+            covered.extend(elems)
+            parts.append((comp, elems))
+        target = next((r for r, e in self._subs_elems.items()
+                       if isinstance(e, list) and sorted(e) == sorted(covered)), None)
+        empty = "zeros({})"
+        if target is None:
+            # defined over part of the variable's range: the rest is NaN, as
+            # Python PySD
+            dims = self._element_dims(elem)
+            if len(dims) != 1 or not set(covered) <= set(self._subs_elems.get(dims[0][0], [])):
+                return None
+            target, empty = dims[0][0], "fill(NaN, {})"
+        order = self._subs_elems[target]
+        lines = [f"let _v = {empty.format(len(order))}"]
+        for comp, elems in parts:
+            positions = ", ".join(str(order.index(e) + 1) for e in elems)
             if isinstance(comp.ast, GetConstantsStructure):
                 cell = comp.ast.cell
-                if cell.endswith('*'):
-                    transpose = True
-                clean_cell = cell.rstrip('*')
-                if file_expr is None:
-                    file_expr = f'joinpath(@__DIR__, "{comp.ast.file}")'
-                    tab = comp.ast.tab
-                specs.append(f'"{clean_cell}"')
-            elif isinstance(comp.ast, (int, float)):
-                val = format_number(comp.ast)
-                coords = self._comp_coords(comp)
-                n_elems = 1
-                for dim_elems in coords.values():
-                    n_elems *= max(len(dim_elems), 1)
-                if n_elems > 1:
-                    specs.append(f"fill({val}, {n_elems})")
-                else:
-                    specs.append(f"[{val}]")
-            else:  # pragma: no cover  # unreachable: _const_like ensures GCS or numeric only
-                visitor = JuliaASTVisitor(
-                    self.namespace, self.inline_registry,
-                    self.needed_helpers,
-                    lookup_names=self.lookup_identifiers,
-                    macro_names=self._known_macro_names,
-                )
-                val = visitor.visit(comp.ast)
-                coords = self._comp_coords(comp)
-                n_elems = 1
-                for dim_elems in coords.values():
-                    n_elems *= max(len(dim_elems), 1)
-                if n_elems > 1:
-                    specs.append(f"fill({val}, {n_elems})")
-                else:
-                    specs.append(f"[{val}]")
-
-        if file_expr is None:  # pragma: no cover  # unreachable: _const_like has at least one GCS
-            return None
-        specs_str = ", ".join(specs)
-        kw_parts = []
-        if transpose:
-            kw_parts.append("transpose=true")
-        # Multi-dimensional reshaping is handled by the equation generator
-        # which uses flat indexing, so we keep the result flat here.
-        kw = ("; " + ", ".join(kw_parts)) if kw_parts else ""
-        return (
-            f'pysd_xlsx_read_constant({file_expr}, '
-            f'"{tab}", [{specs_str}]{kw})'
-        )
+                kw = "; transpose=true" if cell.endswith("*") else ""
+                block = _cell_block(cell.rstrip("*"), self._comp_coords(comp), cell.endswith("*"))
+                value = (f'pysd_xlsx_read_constant(joinpath(@__DIR__, "{comp.ast.file}"), '
+                         f'"{comp.ast.tab}", "{block}"{kw})')
+            else:
+                value = format_number(comp.ast)
+            lines.append(f"    _v[[{positions}]] .= {value}")
+        lines += ["    _v", "end"]
+        return "\n".join(lines)
 
     def _read_get_constants_baked(
         self, elem: "AbstractElement", identifier: str
     ) -> Optional[str]:
         """Fall back to reading constants at translation time for complex cases."""
+        values = self._external_constant_values(elem, identifier)
+        return None if values is None else _format_julia_value(values)
+
+    def _external_constant_values(self, elem: "AbstractElement", identifier: str):
+        """The values of an external constant (GET XLS/DIRECT CONSTANTS, in
+        one or several parts, possibly mixed with numbers), read now; None if
+        they cannot be read."""
         try:
             from pysd.py_backend.external import ExtConstant
 
@@ -3478,7 +3902,7 @@ class JuliaSectionBuilder:
                 ext.add(ast_i.file, ast_i.tab, ast_i.cell, comp_coords)
 
             ext.initialize()
-            return _format_julia_value(ext.data)
+            return ext.data
 
         except Exception as exc:  # pragma: no cover
             warn(
@@ -3508,7 +3932,6 @@ class JuliaSectionBuilder:
         """
         import numpy as np
         from pysd.py_backend.external import ExtConstant
-        from pysd.builders.julia.julia_expressions_builder import format_number
 
         all_comps = elem.components
 
@@ -3573,8 +3996,8 @@ class JuliaSectionBuilder:
             vals = [elem_values.get(e, 0.0) for e in ordered_elems]
 
         if len(vals) == 1:
-            return format_number(vals[0])
-        return "[" + ", ".join(format_number(v) for v in vals) + "]"
+            return vals[0]
+        return np.asarray(vals, dtype=float)
 
     def _read_get_constants_piecewise_nd(
         self,
@@ -3589,10 +4012,10 @@ class JuliaSectionBuilder:
         a mix of GCS and literal-value components, each covering a different
         sub-range of one dimension while sharing all other dimensions.
 
-        Example (pymedeas world model):
-            materials_for_o_m_per_capacity_installed_res_elec[RES_ELEC, materials]
-              [RES_ELEC_DISPATCHABLE, materials] = 0   (literal)
-              [RES_ELEC_VARIABLE,     materials] = GCS (Excel data)
+        Example:
+            x[DIM, other]
+              [SUB1, other] = 0   (literal)
+              [SUB2, other] = GCS (Excel data)
 
         The full parent dims are determined by _element_dims, then a numpy
         array is allocated and each component fills its slice.
@@ -3622,9 +4045,9 @@ class JuliaSectionBuilder:
                 if s is None:
                     idx_arrs.append(np.arange(len(elems)))
                 elif s in self._subs_elems:
-                    # Sub-range: indices of its elements in the parent dim
-                    sub_els = set(self._subs_elems[s])
-                    idxs = [i for i, e in enumerate(elems) if e in sub_els]
+                    # Sub-range: indices of its elements in the parent dim,
+                    # in the sub-range's order (the order of its values)
+                    idxs = [elems.index(e) for e in self._subs_elems[s]]
                     idx_arrs.append(np.array(idxs, dtype=int))
                 elif s in elems:
                     idx_arrs.append(np.array([elems.index(s)], dtype=int))
@@ -3674,54 +4097,87 @@ class JuliaSectionBuilder:
                     f"(component {comp_subs}): {exc}"
                 )
 
-        return _format_julia_value(full_arr)
+        return full_arr
 
     # ------------------------------------------------------------------
     # JSON helpers
     # ------------------------------------------------------------------
 
-    def _json_accumulate_constant(
-        self, elem: "AbstractElement", identifier: str, julia_val: str
-    ) -> None:
-        """Store an external constant's value in ``_json_data["constants"]``."""
+    def _interpolation_code(self, name: str, xs, ys, itp_type: str,
+                            kind: str = "lookups") -> Tuple[str, str, str]:
+        """``lookup_interpolation_code`` for a table (``kind="lookups"``) or a
+        time series (``kind="data"``); with the JSON data format, its points
+        are stored in the JSON and read from it when the model loads."""
+        if self.data_format == "json":
+            x_key, y_key = ("time", "values") if kind == "data" else ("x", "y")
+            self._json_data[kind][name] = {
+                x_key: [float(x) for x in xs], y_key: [float(y) for y in ys],
+                "interp_type": itp_type,
+            }
+            ref = f'_model_data["{kind}"]["{name}"]'
+            xs, ys = (f'_json_floats({ref}["{x_key}"])',
+                      f'_json_floats({ref}["{y_key}"])')
+        return lookup_interpolation_code(name, xs, ys, itp_type)
+
+    def _part_constant_values(self, comp: "AbstractComponent", identifier: str):
+        """The values of one GET CONSTANTS part, over its own elements: an
+        array over the ranges it is defined over (the positions fixed to one
+        element dropped), as the part's Excel cells; None if not read."""
         import numpy as np
+        from pysd.py_backend.external import ExtConstant
         try:
-            from pysd.py_backend.external import ExtConstant
-            comp0 = elem.components[0]
-            coords0 = self._comp_coords(comp0)
+            coords = self._comp_coords(comp)
             ext = ExtConstant(
-                file_name=comp0.ast.file,
-                tab=comp0.ast.tab,
-                cell=comp0.ast.cell,
-                coords=coords0,
-                root=self.root,
-                final_coords={k: self._subs_elems.get(k, v) for k, v in coords0.items()},
-                py_name=identifier,
-            )
+                file_name=comp.ast.file, tab=comp.ast.tab, cell=comp.ast.cell,
+                coords=coords, root=self.root, final_coords=coords,
+                py_name=identifier)
             ext.initialize()
-            raw = ext.data
-            if hasattr(raw, "values"):
-                raw = raw.values
-            arr = np.asarray(raw, dtype=float)
-            if arr.ndim == 0:
-                values: object = float(arr)
-                dims: list = []
-            else:
-                values = arr.tolist()
-                dims = [f"dim{i}" for i in range(arr.ndim)]
-            self._json_data["constants"][identifier] = {
-                "dims": dims,
-                "coords": {},
-                "values": values,
-                "units": elem.units or "",
-            }
-        except Exception:
-            # Best-effort; fall back to the Julia literal string
-            self._json_data["constants"][identifier] = {
-                "dims": [], "coords": {},
-                "values": julia_val,
-                "units": elem.units or "",
-            }
+        except Exception as exc:
+            warn(f"Could not read external constant for '{identifier}': {exc}")
+            return None
+        data = ext.data
+        if not hasattr(data, "dims"):
+            return data
+        subs = list(comp.subscripts[0]) if comp.subscripts else []
+        fixed = [dim for dim, sub in zip(coords, subs) if sub not in self._subs_elems]
+        return np.asarray(data.squeeze([d for d in fixed if d in data.dims]).values,
+                          dtype=float)
+
+    def _json_constant(
+        self, elem: "AbstractElement", identifier: str
+    ) -> Optional[str]:
+        """Store an external constant's values in ``_json_data["constants"]``
+        and return the Julia expression that reads them from ``_model_data``
+        (None if the values cannot be read)."""
+        import numpy as np
+        values = None
+        if len(elem.components) == 1:
+            values = self._part_constant_values(elem.components[0], identifier)
+        if len(elem.components) > 1:
+            # in parts: each part's values at its elements
+            values = self._read_get_constants_piecewise_nd(
+                elem, identifier,
+                [c for c in elem.components if isinstance(c.ast, GetConstantsStructure)],
+                [c for c in elem.components if not isinstance(c.ast, GetConstantsStructure)])
+        if values is None:
+            values = self._external_constant_values(elem, identifier)
+        if values is None:
+            return None
+        if hasattr(values, "values"):
+            values = values.values
+        arr = np.asarray(values, dtype=float)
+        # arrays flattened in Julia's (column-major) order, with their shape
+        self._json_data["constants"][identifier] = {
+            "shape": list(arr.shape),
+            "values": float(arr) if arr.ndim == 0
+                      else arr.flatten(order="F").tolist(),
+            "units": elem.units or "",
+        }
+        self._json_add_limits(elem, identifier)
+        ref = f'_model_data["constants"]["{identifier}"]["values"]'
+        if arr.ndim == 0:
+            return f"_json_float({ref})"
+        return f"reshape(_json_floats({ref}), {', '.join(str(n) for n in arr.shape)})"
 
     # ------------------------------------------------------------------
     # JSON data file
@@ -3737,9 +4193,8 @@ class JuliaSectionBuilder:
             {
               "constants": {
                 "<jl_id>": {
-                  "dims": [...],
-                  "coords": {...},
-                  "values": <scalar|list>,
+                  "shape": [...],
+                  "values": <scalar|list in column-major order>,
                   "units": ""
                 }
               },
@@ -3747,16 +4202,14 @@ class JuliaSectionBuilder:
                 "<jl_id>": {
                   "x": [...],
                   "y": [...],
-                  "interp_type": "interpolate",
-                  "subscripts": []
+                  "interp_type": "interpolate"
                 }
               },
               "data": {
                 "<jl_id>": {
                   "time": [...],
                   "values": [...],
-                  "interp_type": "interpolate",
-                  "subscripts": []
+                  "interp_type": "interpolate"
                 }
               }
             }
@@ -3766,8 +4219,19 @@ class JuliaSectionBuilder:
         # Use self.path.stem (not self.model_name) so macro sections write
         # their data file next to their own .jl file.
         json_path = self.path.with_name(f"{self.path.stem}_data.json")
+        def no_nan(value):
+            # JSON has no NaN: a missing value is written as null
+            if isinstance(value, dict):
+                return {k: no_nan(v) for k, v in value.items()}
+            if isinstance(value, list):
+                return [no_nan(v) for v in value]
+            if isinstance(value, float) and math.isnan(value):
+                return None
+            return value
+
         json_path.write_text(
-            json.dumps(self._json_data, indent=2), encoding="UTF-8"
+            json.dumps(no_nan(self._json_data), indent=2, allow_nan=False),
+            encoding="UTF-8"
         )
         return json_path
 
@@ -3778,7 +4242,10 @@ class JuliaSectionBuilder:
     def _build(self) -> None:
         """Write the whole model as one ``.jl`` file."""
         all_eqs: List[str] = []
-        for eqs, _is_ctrl in self.built_elements.values():
+        for identifier, (eqs, _is_ctrl) in self.built_elements.items():
+            # the variable's units and documentation, above its equations
+            if eqs and identifier in self._var_comments:
+                all_eqs.append(f"# {self._var_comments[identifier]}")
             all_eqs.extend(eqs)
         if self.data_format == "json":
             self._write_data_json()
@@ -3901,12 +4368,7 @@ class JuliaSectionBuilder:
     # ------------------------------------------------------------------
 
     def _file_header(self, extra_packages: bool = False) -> str:
-        if self.backend == "mtk":
-            return self._file_header_mtk(extra_packages)
-        # OrdinaryDiffEq v7 split Euler into OrdinaryDiffEqLowOrderRK.
-        # PySD re-exports the helper functions (pysd_*), the Excel readers
-        # (pysd_xlsx_read_*) and DataInterpolations, so it is always imported.
-        uses = ["OrdinaryDiffEq", "PySD", "NCDatasets"]
+        uses = ["ModelingToolkit", "OrdinaryDiffEq", "OrdinaryDiffEqLowOrderRK", "PySD", "NCDatasets"]
         has_lookups = bool(self.lookup_const_decls)
         if has_lookups or extra_packages:
             uses.append("DataInterpolations")
@@ -3916,40 +4378,34 @@ class JuliaSectionBuilder:
             f"# Model {self.model_name}\n"
             f"# Translated using PySD version {__version__}\n\n"
             f"using {', '.join(uses)}\n\n"
-            f'check_compat(v"0.1.0")\n\n'
-        )
-        if self.data_format == "json":
-            json_fname = f"{self.path.stem}_data.json"
-            header += (
-                f'const _model_data = JSON3.read(read(joinpath(@__DIR__, "{json_fname}"), String))\n\n'
-            )
-        return header
-
-    def _file_header_mtk(self, extra_packages: bool = False) -> str:
-        uses = ["ModelingToolkit", "OrdinaryDiffEq", "PySD", "NCDatasets"]
-        has_lookups = bool(self.lookup_const_decls)
-        if has_lookups or extra_packages:
-            uses.append("DataInterpolations")
-        if self.data_format == "json":
-            uses.append("JSON3")
-        header = (
-            f"# Model {self.model_name}\n"
-            f"# Translated using PySD version {__version__}\n\n"
-            f"using {', '.join(uses)}\n\n"
-            f'check_compat(v"0.1.0")\n\n'
+            f'check_compat(v"{PYSD_JL_VERSION}")\n\n'
             "@independent_variables t\n"
             "D = Differential(t)\n\n"
         )
         if self.data_format == "json":
             json_fname = f"{self.path.stem}_data.json"
             header += (
-                f'const _model_data = JSON3.read(read(joinpath(@__DIR__, "{json_fname}"), String))\n\n'
+                f'const _model_data = JSON3.read(read(joinpath(@__DIR__, "{json_fname}"), String))\n'
+                "# JSON has no NaN: a missing value is null\n"
+                "_json_float(x) = Float64(something(x, NaN))\n"
+                "_json_floats(v) = Float64[_json_float(x) for x in v]\n\n"
             )
         return header
 
     def _helpers_block(self) -> str:
-        # Helpers are provided by `using PySD` — nothing to inline.
-        return ""
+        # Helpers are provided by `using PySD`; with MTK, the allocations as
+        # one element each, registered so that MTK calls them as they are
+        # (they sort and search numbers) when the model runs
+        out = []
+        if "by_priority" in self._mtk_allocate:
+            out += ["_allocate_by_priority(request::AbstractVector, priority::AbstractVector, width::Real, supply::Real, i::Integer) =",
+                    "    pysd_allocate_by_priority(request, priority, width, supply)[i]",
+                    "@register_symbolic _allocate_by_priority(request::AbstractVector, priority::AbstractVector, width::Real, supply::Real, i::Integer)"]
+        if "available" in self._mtk_allocate:
+            out += ["_allocate_available(request::AbstractVector, pp::AbstractMatrix, avail::Real, i::Integer) =",
+                    "    pysd_allocate_available(request, pp, avail)[i]",
+                    "@register_symbolic _allocate_available(request::AbstractVector, pp::AbstractMatrix, avail::Real, i::Integer)"]
+        return "# ALLOCATE, one element at a time\n" + "\n".join(out) + "\n\n" if out else ""
 
     def _tab_data_block(self) -> str:
         """Emit tab-file DATA variable infrastructure (only when DataStructure
@@ -4012,6 +4468,8 @@ class JuliaSectionBuilder:
         lines.append("end")
         lines.append("")
         lines.append("_tab_val(key::String, t::Real) = haskey(_tab_data, key) ? Float64(_tab_data[key](t)) : 0.0")
+        # read when the model runs (the files are loaded then), not when built
+        lines.append("@register_symbolic _tab_val(key::String, t::Real)")
         lines.append("")
 
         # NC data-file infrastructure: registry + _load_nc_data!
@@ -4033,7 +4491,10 @@ class JuliaSectionBuilder:
         lines.append("            for (varname, (method, nd)) in _nc_data_registry")
         lines.append("                haskey(ds, varname) || continue")
         lines.append("                try")
+        # NetCDF files list time first (PySD/xarray layout); NCDatasets returns
+        # the dimensions reversed, so flip back to (time, dim_1, ..., dim_n).
         lines.append("                    data = Array(ds[varname])")
+        lines.append("                    data = permutedims(data, ndims(data):-1:1)")
         lines.append("                    if nd == 0")
         lines.append("                        _tab_data[varname] = pysd_build_tab_itp(Float64.(vec(data)), ts, method)")
         lines.append("                    elseif nd == 1")
@@ -4058,96 +4519,15 @@ class JuliaSectionBuilder:
         return "\n".join(lines) + "\n"
 
     def _lookup_block(self) -> str:
-        if not self.lookup_const_decls and not self._json_data.get("lookups") \
-                and not self._json_data.get("data"):
+        if not self.lookup_const_decls:
             return ""
         lines = ["# Lookup tables"]
-        emit_register = (self.backend == "mtk")
-        if self.data_format == "json":
-            # JSON mode: build LinearInterpolation from _model_data at startup
-            for key in list(self._json_data.get("lookups", {})):
-                itp_name = f"{key}_itp"
-                lines.append(
-                    f'const {itp_name} = LinearInterpolation('
-                    f'Float64.(_model_data["lookups"]["{key}"]["y"]), '
-                    f'Float64.(_model_data["lookups"]["{key}"]["x"]))'
-                )
-                lines.append(f"{key}(x) = {itp_name}(x)")
-                if emit_register:
-                    lines.append(f"@register_symbolic {key}(x::Real)")
-            for key in list(self._json_data.get("data", {})):
-                itp_name = f"{key}_itp"
-                lines.append(
-                    f'const {itp_name} = LinearInterpolation('
-                    f'Float64.(_model_data["data"]["{key}"]["values"]), '
-                    f'Float64.(_model_data["data"]["{key}"]["time"]))'
-                )
-                lines.append(f"{key}(x) = {itp_name}(x)")
-                if emit_register:
-                    lines.append(f"@register_symbolic {key}(x::Real)")
-        else:
-            for const_decl in self.lookup_const_decls:
-                lines.append(const_decl)
-            for func_decl in self.lookup_func_decls:
-                lines.append(func_decl)
-            if emit_register:
-                for reg_decl in self.lookup_register_decls:
-                    lines.append(reg_decl)
+        lines += self.lookup_const_decls
+        lines += self.lookup_func_decls
+        lines += self.lookup_register_decls
         return "\n".join(lines) + "\n\n"
 
     def _declarations_block(self) -> str:
-        if self.backend == "mtk":
-            return self._declarations_block_mtk()
-        lines: List[str] = []
-        if self.subs_const_decls:
-            lines.append("# Subscript dimension sizes")
-            lines.extend(self.subs_const_decls)
-            lines.append("")
-        if self.param_decls:
-            lines.append("# Parameters")
-            for decl in self.param_decls:
-                # Convert "@parameters name = value" to "const name = value"
-                if decl.startswith("@parameters "):
-                    val_part = decl[len("@parameters "):]
-                    if " = " in val_part:
-                        name, val = val_part.split(" = ", 1)
-                        name = name.strip()
-                        val = val.strip()
-                        json_consts = self._json_data.get("constants", {})
-                        if self.data_format == "json" and name in json_consts:
-                            entry = json_consts[name]
-                            if entry.get("dims"):
-                                lines.append(
-                                    f'const {name} = pysd_safe(Float64.'
-                                    f'(_model_data["constants"]["{name}"]["values"]))'
-                                )
-                            else:
-                                lines.append(
-                                    f'const {name} = Float64('
-                                    f'_model_data["constants"]["{name}"]["values"])'
-                                )
-                        elif "pysd_xlsx_read_constant" in val:
-                            lines.append(f"const {name} = pysd_safe({val})")
-                        else:
-                            lines.append("const " + val_part)
-                    else:  # pragma: no cover  # all @parameters entries include "= value"
-                        lines.append("const " + val_part)
-                elif decl.startswith("#"):
-                    lines.append(decl)
-                else:  # pragma: no cover  # param_decls only contains @parameters or # prefixed entries
-                    lines.append(decl)
-        if self.ext_const_decls:
-            lines.append("\n# External constants")
-            for decl in self.ext_const_decls:
-                name_eq = decl.split(" = ", 1)
-                if len(name_eq) == 2 and ("pysd_xlsx_read_constant" in decl
-                                          or decl.strip().startswith("const") and "[" in name_eq[1]):
-                    lines.append(f"{name_eq[0]} = pysd_safe({name_eq[1]})")
-                else:
-                    lines.append(decl)
-        return "\n".join(lines) + "\n"
-
-    def _declarations_block_mtk(self) -> str:
         lines: List[str] = []
         if self.subs_const_decls:
             lines.append("# Subscript dimension sizes")
@@ -4155,7 +4535,10 @@ class JuliaSectionBuilder:
             lines.append("")
         if self.stock_decls or self.aux_decls:
             lines.append("# State and auxiliary variables")
-            lines.extend(self.stock_decls)
+            # irreducible: mtkcompile must keep the stocks as unknowns (it may
+            # otherwise keep an alias instead and make the stock observed, and
+            # u0 is matched to the unknowns by name)
+            lines.extend(f"{d} [irreducible = true]" for d in self.stock_decls)
             lines.extend(self.aux_decls)
             lines.append("")
         if self.param_decls:
@@ -4172,278 +4555,28 @@ class JuliaSectionBuilder:
                     lines.append(decl)
         return "\n".join(lines) + "\n"
 
+    # ------------------------------------------------------------------
+    # Simulation control
+    # ------------------------------------------------------------------
+
+    def _control_equations_mtk(self) -> List[str]:
+        """The control variables as equations, when they change during the run."""
+        if not self._dynamic_controls():
+            return []
+        defaults = {"initial_time": "_initial_time", "final_time": "100.0",
+                    "time_step": "1.0", "saveper": "time_step"}
+        return [f"{name} ~ {self.control_vals.get(name) or defaults[name]}"
+                for name in ("initial_time", "final_time", "time_step", "saveper")]
+
     def _equations_block(self, equations: List[str]) -> str:
-        if self.backend == "mtk":
-            return self._equations_block_mtk(equations)
-        if not equations:
-            return (
-                "function rhs!(du, u, p, t)\nend\n\n"
-                "function observe(u, t)\n    return Dict{String,Any}()\nend\n"
-            )
-
-        # Collect stock names and sizes from u0_entries
-        # Each entry is "var => init" or "var[idx] => init"
-        stock_info: Dict[str, int] = {}  # name -> count
-        for entry in self.u0_entries:
-            name = entry.split("=>")[0].strip()
-            base = name.split("[")[0]
-            stock_info[base] = stock_info.get(base, 0) + 1
-
-        # Build state variable index map: name -> (start_idx, size)
-        stock_indices: Dict[str, int] = {}
-        stock_sizes: Dict[str, int] = {}
-        idx = 1
-        for name, size in stock_info.items():
-            stock_indices[name] = idx
-            stock_sizes[name] = size
-            idx += size
-
-        # Separate ODE equations (D(var) ~ ...) from algebraic (var ~ ...)
-        ode_lines = []
-        alg_lines = []
-        for eq in equations:
-            eq = eq.strip().rstrip(",")
-            if not eq or eq.startswith("#"):
-                continue
-            if eq.startswith("D(") or "Symbolics.scalarize" in eq:
-                ode_lines.append(eq)
-            elif eq.startswith("["):
-                if eq.startswith("[D("):
-                    ode_lines.append(eq)
-                else:
-                    alg_lines.append(eq)
-            else:
-                alg_lines.append(eq)
-
-        # Detect stock dimensionality from ODE equations
-        stock_dims: Dict[str, List[str]] = {}
-        for eq in ode_lines:
-            eq_s = eq.strip().rstrip(",")
-            if eq_s.startswith("["):
-                inner = eq_s.strip().lstrip("[").rstrip(".]")
-                m = re.match(r"D\((\w+)\[([^\]]+)\]\)", inner)
-                if m:
-                    name = m.group(1)
-                    idx_parts = [x.strip() for x in m.group(2).split(",")]
-                    if name not in stock_dims or len(idx_parts) > len(stock_dims[name]):
-                        # Find dims from for clause
-                        ranges = re.findall(r"in\s+\d+:(\w+)", eq_s)
-                        if ranges:
-                            stock_dims[name] = ranges
-
-        # Build state-variable unpacking lines (shared by rhs! and observe)
-        state_lines: List[str] = []
-        for name in stock_indices:
-            idx = stock_indices[name]
-            size = stock_sizes[name]
-            if size == 1:
-                state_lines.append(f"    {name} = u[{idx}]")
-            elif name in stock_dims and len(stock_dims[name]) >= 2:
-                dims = stock_dims[name]
-                dims_str = ", ".join(dims)
-                state_lines.append(
-                    f"    {name} = reshape(@view(u[{idx}:{idx + size - 1}]), {dims_str})"
-                )
-            else:
-                state_lines.append(f"    {name} = @view u[{idx}:{idx + size - 1}]")
-
-        # Pre-allocate auxiliary arrays
-        # Scan equations for indexed assignments like "var[i] = ..."
-        alloc_needed: Dict[str, List[str]] = {}  # name -> [dim1, dim2, ...]
-
-        # Seed from @variables aux declarations — these always have correct symbolic
-        # ranges, e.g. "@variables my_var(t)[1:N_REGION, 1:N_SEC_ALL]"
-        for decl in self.aux_decls:
-            m_vd = re.match(r"@variables\s+(\w+)\(t\)\[([^\]]+)\]", decl.strip())
-            if m_vd:
-                vname = m_vd.group(1)
-                ranges = [r.strip() for r in m_vd.group(2).split(",")]
-                dims_from_decl = []
-                for spec in ranges:
-                    dims_from_decl.append(spec.split(":")[1] if ":" in spec else spec)
-                alloc_needed[vname] = dims_from_decl
-
-        # First pass: scan ALL equations (LHS AND RHS) for max literal indices
-        all_eq_text = "\n".join(alg_lines)
-        for m in re.finditer(r"\b(\w+)\[([^\]]+)\]", all_eq_text):
-            name = m.group(1)
-            if name in stock_indices or name.startswith("du") or name.startswith("u"):
-                continue
-            indices = [x.strip() for x in m.group(2).split(",")]
-            cur = alloc_needed.get(name, [])
-            while len(cur) < len(indices):
-                cur.append("0")
-            for d, idx in enumerate(indices):
-                try:
-                    val = int(idx)
-                    old = int(cur[d]) if cur[d].isdigit() else 0
-                    cur[d] = str(max(old, val))
-                except ValueError:
-                    pass
-            alloc_needed[name] = cur
-
-        # Second pass: scan comprehensions for symbolic ranges (N_CONST)
-        # Scan ALL equations for indexed LHS assignments
-        for eq in alg_lines:
-            eq_s = eq.strip().rstrip(",")
-
-            # Comprehension: [var[i, j] ~ ... for i in 1:N, j in 1:M]...
-            if eq_s.startswith("["):
-                m2 = re.match(r"\[(\w+)\[", eq_s)
-                if m2:
-                    name = m2.group(1)
-                    if name not in stock_indices:
-                        all_dims = []
-                        # Reconstruct dimension order from for clause
-                        for m_for in re.finditer(r"in\s+(?:(\d+:\w+)|\[([^\]]+)\])", eq_s):
-                            if m_for.group(1):
-                                all_dims.append(m_for.group(1).split(":")[1])
-                            elif m_for.group(2):
-                                all_dims.append(str(len(m_for.group(2).split(","))))
-                        cur = alloc_needed.get(name, [])
-                        if len(all_dims) >= len(cur):
-                            # Merge: symbolic N_* wins over literal; larger literal wins
-                            merged = []
-                            for i, new_d in enumerate(all_dims):
-                                old_d = cur[i] if i < len(cur) else "0"
-                                is_new_sym = not new_d.isdigit()
-                                is_old_sym = not old_d.isdigit()
-                                if is_old_sym:
-                                    merged.append(old_d)  # keep existing symbolic
-                                elif is_new_sym:
-                                    merged.append(new_d)  # new symbolic wins
-                                else:
-                                    merged.append(str(max(int(old_d), int(new_d))))
-                            alloc_needed[name] = merged
-                continue
-
-            # Individual: var[idx1, idx2] ~ expr
-            m = re.match(r"(\w+)\[([^\]]+)\]\s*~", eq_s)
-            if m:
-                name = m.group(1)
-                indices = [x.strip() for x in m.group(2).split(",")]
-                if name not in stock_indices:
-                    cur = alloc_needed.get(name, [])
-                    n_dims = len(indices)
-                    # Ensure we have enough dimensions
-                    while len(cur) < n_dims:  # pragma: no cover  # first pass always pre-populates alloc_needed to exact size
-                        cur.append("0")
-                    for d, idx in enumerate(indices):
-                        try:
-                            val = int(idx)
-                            old = int(cur[d]) if cur[d].isdigit() else 0  # pragma: no cover  # cur[d] always "0" or str(int)
-                            cur[d] = str(max(old, val))
-                        except ValueError:  # pragma: no cover  # per-index equations always have integer indices
-                            pass
-                    alloc_needed[name] = cur
-
-        # Build alloc lines (shared by rhs! and observe)
-        alloc_lines: List[str] = []
-        for name, dims in sorted(alloc_needed.items()):
-            dims = [d if d != "0" else "100" for d in dims]
-            if len(dims) == 1:
-                alloc_lines.append(f"    {name} = pysd_safe(zeros({dims[0]}))")
-            else:
-                dims_str = ", ".join(dims)
-                alloc_lines.append(f"    {name} = pysd_safe(zeros({dims_str}))")
-
-        # Build aux assignment lines (shared by rhs! and observe), collecting names
-        sorted_alg = self._topo_sort_equations(alg_lines, stock_indices)
-        aux_assign_lines: List[str] = []
-        scalar_aux_names: List[str] = []
-        seen_aux: set = set(alloc_needed.keys())
-        for eq in sorted_alg:
-            if "Symbolics.scalarize" in eq or ".~" in eq:  # pragma: no cover  # scalarize/.~ equations route to ode_lines at line 4208, never appear in alg_lines
-                continue
-            converted = self._convert_eq_to_assignment(eq)
-            # Collect scalar aux variable name from first converted line
-            if converted:
-                m_lhs = re.match(r"\s*(\w+)\s*=", converted[0])
-                if m_lhs:
-                    vname = m_lhs.group(1)
-                    if vname in self._var_comments:
-                        aux_assign_lines.append(f"    # {self._var_comments[vname]}")
-                    if vname not in stock_indices and vname not in seen_aux:
-                        seen_aux.add(vname)
-                        scalar_aux_names.append(vname)
-            aux_assign_lines.extend(f"    {line}" for line in converted)
-
-        # ------------------------------------------------------------------ #
-        # rhs!(du, u, p, t)                                                  #
-        # ------------------------------------------------------------------ #
-        func_lines = ["function rhs!(du, u, p, t)"]
-        func_lines.append("    # State variables")
-        func_lines.extend(state_lines)
-        func_lines.append("")
-        func_lines.append("    # Auxiliaries")
-        if alloc_lines:
-            func_lines.extend(alloc_lines)
-            func_lines.append("")
-        func_lines.extend(aux_assign_lines)
-
-        # Create reshaped views of du for multi-dimensional stocks
-        func_lines.append("")
-        func_lines.append("    # Derivatives")
-        for name in stock_indices:
-            if name in stock_dims and len(stock_dims[name]) >= 2:
-                idx = stock_indices[name]
-                size = stock_sizes[name]
-                dims = stock_dims[name]
-                dims_str = ", ".join(dims)
-                func_lines.append(
-                    f"    du_{name} = reshape(@view(du[{idx}:{idx + size - 1}]), {dims_str})"
-                )
-        _emitted_stock_comments: set = set()
-        for eq in ode_lines:
-            if "Symbolics.scalarize" in eq or ".~" in eq:  # pragma: no cover  # these forms only appear in alg_lines, not ode_lines
-                continue
-            # Prepend comment for the stock variable (once per stock)
-            m_stock = re.match(r"\[?D\((\w+)", eq.strip())
-            if m_stock:
-                sname = m_stock.group(1)
-                if sname in self._var_comments and sname not in _emitted_stock_comments:
-                    func_lines.append(f"    # {self._var_comments[sname]}")
-                    _emitted_stock_comments.add(sname)
-            converted = self._convert_ode_to_du(eq, stock_indices)
-            for line in converted:
-                func_lines.append(f"    {line}")
-
-        func_lines.append("    return nothing")
-        func_lines.append("end")
-
-        # ------------------------------------------------------------------ #
-        # observe(u, t) — reconstruct every variable at a given state/time   #
-        # ------------------------------------------------------------------ #
-        obs_lines = ["function observe(u, t)"]
-        obs_lines.append("    # State variables")
-        obs_lines.extend(state_lines)
-        obs_lines.append("")
-        obs_lines.append("    # Auxiliaries")
-        if alloc_lines:
-            obs_lines.extend(alloc_lines)
-            obs_lines.append("")
-        obs_lines.extend(aux_assign_lines)
-        obs_lines.append("")
-        # Module-level consts (INITIAL, GET CONSTANTS, etc.) are in scope inside
-        # observe because they are module globals — just reference them by name.
-        const_names = self._const_names_for_observe(set(stock_indices) | seen_aux)
-        obs_lines.append("")
-        obs_lines.append("    return Dict{String,Any}(")
-        for name in list(stock_indices.keys()) + list(alloc_needed.keys()) + scalar_aux_names + const_names:
-            obs_lines.append(f'        "{name}" => {name},')
-        obs_lines.append("    )")
-        obs_lines.append("end")
-
-        return "\n".join(func_lines) + "\n\n" + "\n".join(obs_lines) + "\n"
-
-    def _equations_block_mtk(self, equations: List[str]) -> str:
+        equations = list(equations) + self._control_equations_mtk()
         if not equations:
             return "eqs = Equation[]\n"
         eq_lines = ",\n    ".join(equations)
         return f"eqs = Equation[\n    {eq_lines},\n]\n"
 
     def _const_names_for_observe(self, already_known: set) -> List[str]:
-        """Return names of module-level consts not yet in the observe Dict.
+        """Return names of module-level consts not in *already_known*.
 
         Scans param_decls and ext_const_decls for ``@parameters name = ...``
         or ``const name = ...`` lines.  Names in *already_known* (stocks,
@@ -4462,295 +4595,33 @@ class JuliaSectionBuilder:
                     names.append(name)
         return names
 
-    @staticmethod
-    def _extract_lhs_name(eq: str) -> Optional[str]:
-        """Extract the variable name defined by an equation."""
-        eq = eq.strip().rstrip(",")
-        if eq.startswith("["):
-            inner = eq.strip().lstrip("[").rstrip(".]")
-            m = re.match(r"(\w+)\[", inner)
-            return m.group(1) if m else None
-        m = re.match(r"(\w+)(?:\[.*?\])?\s*~", eq)
-        return m.group(1) if m else None
-
-    @staticmethod
-    def _extract_rhs_identifiers(eq: str) -> Set[str]:
-        """Extract all identifiers referenced on the RHS of an equation."""
-        eq = eq.strip().rstrip(",")
-        if eq.startswith("#"):
-            return set()
-        # Split on ~ to get RHS
-        parts = eq.split(" ~ ", 1)
-        if len(parts) < 2:
-            parts = eq.split(" = ", 1)
-        rhs = parts[-1] if len(parts) == 2 else eq
-        # Find all word tokens (potential variable references)
-        tokens = set(re.findall(r"\b([a-z_]\w*)\b", rhs))
-        # Remove Julia keywords and numeric-like tokens
-        tokens -= {"for", "in", "end", "if", "else", "elseif", "true", "false",
-                    "nothing", "Float64", "Int", "sum", "min", "max", "abs",
-                    "log", "exp", "sqrt", "sin", "cos", "tan", "mod", "inv",
-                    "fill", "vec", "reshape", "permutedims", "clamp", "floor",
-                    "prod", "maximum", "minimum", "length", "float"}
-        # Remove PySD helper functions
-        tokens -= {t for t in tokens if t.startswith("pysd_")}
-        return tokens
-
-    def _topo_sort_equations(
-        self, equations: List[str], stock_names: dict
-    ) -> List[str]:
-        """Topologically sort algebraic equations so each variable is defined
-        before it's used.
-
-        Variables that are stocks (in ``stock_names``), parameters (in
-        ``param_decls``/``ext_const_decls``), lookup functions, or constants
-        are considered "available" and don't need to be sorted.
-        """
-        # Collect names that are already available (stocks, params, lookups, etc.)
-        available = set(stock_names.keys())
-        available.add("t")
-        available.add("time_step")
-        available.add("initial_time")
-        available.add("final_time")
-        for decl in self.param_decls:
-            m = re.match(r"@parameters\s+(\w+)", decl)
-            if m:
-                available.add(m.group(1))
-        for decl in self.ext_const_decls:
-            m = re.match(r"const\s+(\w+)", decl)
-            if m:
-                available.add(m.group(1))
-        for decl in self.subs_const_decls:
-            m = re.match(r"const\s+(\w+)", decl)
-            if m:
-                available.add(m.group(1))
-        available.update(self.lookup_identifiers)
-        # Lookup function names (from func_decls like "name(x) = ...")
-        for decl in self.lookup_func_decls:
-            m = re.match(r"(\w+)\(", decl)
-            if m:
-                available.add(m.group(1))
-
-        # Build graph: eq_index -> (lhs_name, set of dependencies)
-        eq_lhs = []
-        eq_deps = []
-        for eq in equations:
-            lhs = self._extract_lhs_name(eq)
-            rhs_ids = self._extract_rhs_identifiers(eq)
-            # Dependencies = RHS identifiers that are NOT available
-            deps = rhs_ids - available
-            eq_lhs.append(lhs)
-            eq_deps.append(deps)
-
-        # Build name -> equation index map
-        name_to_idx: Dict[str, int] = {}
-        for i, lhs in enumerate(eq_lhs):
-            if lhs and lhs not in name_to_idx:
-                name_to_idx[lhs] = i
-
-        # Kahn's algorithm for topological sort
-        n = len(equations)
-        in_degree = [0] * n
-        dependents: List[List[int]] = [[] for _ in range(n)]
-
-        for i in range(n):
-            resolved_deps = set()
-            for dep in eq_deps[i]:
-                if dep in name_to_idx:
-                    j = name_to_idx[dep]
-                    if j != i and j not in resolved_deps:
-                        dependents[j].append(i)
-                        in_degree[i] += 1
-                        resolved_deps.add(j)
-
-        from collections import deque
-        queue = deque(i for i in range(n) if in_degree[i] == 0)
-        sorted_order = []
-
-        while queue:
-            i = queue.popleft()
-            sorted_order.append(i)
-            for j in dependents[i]:
-                in_degree[j] -= 1
-                if in_degree[j] == 0:
-                    queue.append(j)
-
-        # Any remaining equations have circular dependencies — append them at end
-        if len(sorted_order) < n:
-            remaining = [i for i in range(n) if i not in set(sorted_order)]
-            sorted_order.extend(remaining)
-
-        return [equations[i] for i in sorted_order]
-
-    def _convert_eq_to_assignment(self, eq: str) -> List[str]:
-        """Convert 'var ~ expr' to 'var = expr'."""
-        eq = eq.strip().rstrip(",")
-        # Handle comprehension: [var[i] ~ expr for _i in 1:N]...
-        if eq.startswith("["):
-            # Strip exactly: outer "[", then trailing "...", then outer "]".
-            # Using rstrip(".]") is wrong for multi-dim for-clauses that contain
-            # list ranges like [1, 2, 3] — those brackets would also be stripped.
-            _eq = eq.strip()
-            if _eq.endswith("..."):
-                _eq = _eq[:-3]
-            if _eq.endswith("]"):
-                _eq = _eq[:-1]
-            inner = _eq.lstrip("[")
-            # Find the outer "for" clause — the one NOT inside brackets.
-            # Walk backwards to find "for" at bracket depth 0.
-            for_pos = None
-            depth = 0
-            for i in range(len(inner) - 1, 3, -1):
-                c = inner[i]
-                if c in ")]":
-                    depth += 1
-                elif c in "([":
-                    depth -= 1
-                elif depth == 0 and inner[i:i+4] == "for " and inner[i-1] == " ":
-                    for_pos = i
-                    break
-            if for_pos is not None:
-                for_clause = inner[for_pos + 4:]
-                body = inner[:for_pos].rstrip()
-                body = body.replace(" ~ ", " = ", 1)
-                return [
-                    f"for {for_clause}",
-                    f"    {body}",
-                    "end",
-                ]
-            raise ValueError(
-                f"Cannot convert comprehension equation to assignment: no outer "
-                f"'for' clause found at depth 0 in: {eq!r}"
-            )
-        return [eq.replace(" ~ ", " = ", 1)]
-
-    def _convert_ode_to_du(self, eq: str, stock_indices: dict) -> List[str]:
-        """Convert 'D(var) ~ expr' to 'du[i] = expr'."""
-        eq = eq.strip().rstrip(",")
-        # Handle comprehension: [D(var[i]) ~ expr for i in 1:N]...
-        if eq.startswith("["):
-            _eq = eq.strip()
-            if _eq.endswith("..."):
-                _eq = _eq[:-3]
-            if _eq.endswith("]"):
-                _eq = _eq[:-1]
-            inner = _eq.lstrip("[")
-            # Find the outer "for" at bracket depth 0
-            for_pos = None
-            depth = 0
-            for i in range(len(inner) - 1, 3, -1):
-                c = inner[i]
-                if c in ")]":
-                    depth += 1
-                elif c in "([":
-                    depth -= 1
-                elif depth == 0 and inner[i:i+4] == "for " and inner[i-1] == " ":
-                    for_pos = i
-                    break
-            if for_pos is not None:
-                for_clause = inner[for_pos + 4:]
-                body = inner[:for_pos].rstrip()
-                m_d = re.match(r"D\((\w+)\[([^\]]+)\]\)\s*~\s*(.*)", body)
-                if m_d:
-                    var_name = m_d.group(1)
-                    idx_expr = m_d.group(2)
-                    rhs = m_d.group(3)
-                    # Use reshaped view for multi-dim, flat index for 1D
-                    if "," in idx_expr:
-                        return [
-                            f"for {for_clause}",
-                            f"    du_{var_name}[{idx_expr}] = {rhs}",
-                            "end",
-                        ]
-                    else:
-                        base_idx = stock_indices.get(var_name, 1)
-                        return [
-                            f"for {for_clause}",
-                            f"    du[{base_idx} - 1 + {idx_expr}] = {rhs}",
-                            "end",
-                        ]
-            return [eq.replace(" ~ ", " = ")]
-
-        # Simple scalar: D(var) ~ expr or D(var[N]) ~ expr
-        m = re.match(r"D\((\w+)(?:\[(\d+)\])?\)\s*~\s*(.*)", eq)
-        if m:
-            var_name = m.group(1)
-            idx_str = m.group(2)
-            expr = m.group(3)
-            if idx_str:
-                base_idx = stock_indices.get(var_name, 1)
-                offset = int(idx_str) - 1
-                return [f"du[{base_idx + offset}] = {expr}"]
-            else:
-                idx = stock_indices.get(var_name, 1)
-                return [f"du[{idx}] = {expr}"]
-        return [eq.replace(" ~ ", " = ", 1)]
+    def _active_initials_mtk(self) -> Dict[str, str]:
+        """The variables defined by ACTIVE INITIAL(expr, initial): their initial
+        expressions, by name."""
+        out = {}
+        for name, (eqs, _) in self.built_elements.items():
+            for eq in eqs:
+                m = re.match(rf"\s*{re.escape(name)}\s*~\s*pysd_active_initial\((.*)\)\s*$", eq)
+                if not m:
+                    continue
+                args, depth, start = [], 0, 0
+                text = m.group(1)
+                for i, ch in enumerate(text):
+                    if ch in "([{":
+                        depth += 1
+                    elif ch in ")]}":
+                        depth -= 1
+                    elif ch == "," and depth == 0:
+                        args.append(text[start:i])
+                        start = i + 1
+                args.append(text[start:])
+                if len(args) == 2 and depth == 0:
+                    out[name] = args[1].strip()
+        return out
 
     def _u0_block(self) -> str:
-        if self.backend == "mtk":
-            return self._u0_block_mtk()
         if not self.u0_entries:
-            return "u0 = Float64[]\n"
-
-        # Check if any u0 values reference non-constant expressions
-        needs_init_fn = False
-        for entry in self.u0_entries:
-            if "=>" in entry:
-                rhs = entry.split("=>", 1)[1].strip()
-                # If RHS contains variable references (not just numbers/params)
-                tokens = set(re.findall(r"\b([a-z_]\w*)\b", rhs))
-                # Remove known constants/params
-                for t in list(tokens):
-                    if any(f" {t} =" in d or f" {t}[" in d
-                           for d in self.param_decls + self.ext_const_decls):
-                        tokens.discard(t)
-                if tokens - {"time_step", "initial_time", "final_time", "t"}:
-                    needs_init_fn = True
-                    break
-
-        if needs_init_fn:
-            # Collect all auxiliary identifiers referenced in u0 expressions that
-            # are not module-level constants.  Use observe(zeros, initial_time) to
-            # evaluate them at t=0 so stocks depending on auxiliaries initialise
-            # correctly (e.g. TREND smooth stocks that depend on a dynamic input).
-            dynamic_tokens: set = set()
-            for entry in self.u0_entries:
-                if "=>" in entry:
-                    rhs = entry.split("=>", 1)[1].strip()
-                    tokens = set(re.findall(r"\b([a-z_]\w*)\b", rhs))
-                    for tok in list(tokens):
-                        if any(f" {tok} =" in d or f" {tok}[" in d
-                               for d in self.param_decls + self.ext_const_decls):
-                            tokens.discard(tok)
-                    dynamic_tokens |= tokens - {"time_step", "initial_time", "final_time", "t"}
-
-            n = len(self.u0_entries)
-            lines = [f"u0 = let _obs_init = observe(zeros(Float64, {n}), initial_time)"]
-            for tok in sorted(dynamic_tokens):
-                lines.append(f"    {tok} = get(_obs_init, \"{tok}\", 0.0)")
-            lines.append("    Float64[")
-            for entry in self.u0_entries:
-                if "=>" in entry:
-                    lhs, rhs = entry.split("=>", 1)
-                    lines.append(f"        {rhs.strip()},  # {lhs.strip()}")
-                else:  # pragma: no cover  # all u0_entries use "name => expr" format
-                    lines.append(f"        {entry},")
-            lines.append("    ]")
-            lines.append("end")
-            return "\n".join(lines) + "\n"
-        else:
-            lines = []
-            for entry in self.u0_entries:
-                if "=>" in entry:
-                    lhs, rhs = entry.split("=>", 1)
-                    lines.append(f"    {rhs.strip()},  # {lhs.strip()}")
-                else:  # pragma: no cover  # all u0_entries use "name => expr" format
-                    lines.append(f"    {entry},")
-            return "u0 = Float64[\n" + "\n".join(lines) + "\n]\n"
-
-    def _u0_block_mtk(self) -> str:
-        if not self.u0_entries:
-            return "u0 = []\n"
+            return "u0 = Pair{Num, Float64}[]\n"
         # Build param name → numeric value map from param_decls
         # "@parameters name = value" entries
         param_values: Dict[str, str] = {}
@@ -4760,11 +4631,29 @@ class JuliaSectionBuilder:
                 m = re.match(r"(\w+)\s*=\s*(.+)", rest)
                 if m:
                     param_values[m.group(1)] = m.group(2).strip()
+        initials = self._active_initials_mtk()
         lines = []
         for entry in self.u0_entries:
             if "=>" in entry:
                 lhs, rhs = entry.split("=>", 1)
                 rhs = rhs.strip()
+                # an ACTIVE INITIAL variable starts from its initial value (MTK
+                # would follow its equation, the active value)
+                for _ in range(len(initials)):
+                    new = re.sub(r"\b(\w+)\b(?!\s*\()",
+                                 lambda m: f"({initials[m.group(1)]})" if m.group(1) in initials else m.group(1),
+                                 rhs)
+                    if new == rhs:
+                        break
+                    rhs = new
+                m_rng = re.match(r"\s*(\w+)\[(\d+):(\d+)(.*)\]\s*$", lhs)
+                if m_rng:  # all stages of a pipeline cell
+                    for pname, pval in param_values.items():
+                        rhs = re.sub(rf"\b{re.escape(pname)}\b", pval, rhs)
+                    name, a, b, rest = m_rng.groups()
+                    for k in range(int(a), int(b) + 1):
+                        lines.append(f"    {name}[{k}{rest}] => {rhs},")
+                    continue
                 # Substitute param references with numeric values
                 for pname, pval in param_values.items():
                     rhs = re.sub(rf"\b{re.escape(pname)}\b", pval, rhs)
@@ -4773,63 +4662,219 @@ class JuliaSectionBuilder:
                 lines.append(f"    {entry},")
         return "u0 = [\n" + "\n".join(lines) + "\n]\n"
 
+    _CONTROL_NAMES = ("initial_time", "final_time", "time_step", "saveper")
+
+    def _control_unknowns(self, expr: str) -> set:
+        """Names in a control expression that are not module-level values."""
+        module_names = set(self._const_names_for_observe(set()))
+        names = set(re.findall(r"\b([a-z_]\w*)\b(?!\s*\()", expr))
+        return names - set(self._CONTROL_NAMES) - module_names
+
+    def _dynamic_controls(self) -> bool:
+        """Whether a control variable depends on Time or on model variables
+        (e.g. FINAL TIME = IF THEN ELSE(x > 50, Time, 100)).  They are
+        then variables of the system, read at every step, as Python PySD."""
+        return any(
+            self._control_unknowns(self.control_vals.get(name) or "")
+            for name in self._CONTROL_NAMES
+        )
+
     def _control_block(self) -> str:
         it = self.control_vals.get("initial_time") or "0.0"
         ft = self.control_vals.get("final_time") or "100.0"
         ts = self.control_vals.get("time_step") or "1.0"
+        sp = self.control_vals.get("saveper") or "time_step"
+        if self._dynamic_controls():
+            def at_start(expr: str, when: str, default: str) -> str:
+                if self._control_unknowns(expr) <= {"t"}:
+                    return re.sub(r"\bt\b", when, expr)
+                return default
+            if self._uses_ticks():
+                raise ValueError(
+                    "MTK backend: fixed delays, samples and random draws move by steps of TIME "
+                    "STEP, which changes during the run here; use backend='dsl'")
+            return (
+                "# Simulation control.  These change during the run: variables of the\n"
+                "# system (their equations are with the others), which run_model reads\n"
+                "# at every step; the run starts from INITIAL TIME at time 0.\n"
+                "@variables initial_time(t) final_time(t) time_step(t) saveper(t)\n"
+                f"const _initial_time = {at_start(it, '0.0', '0.0')}\n"
+            )
         return (
             "# Simulation control\n"
             f"initial_time = {it}\n"
             f"final_time   = {ft}\n"
             f"time_step    = {ts}\n"
+            f"saveper      = {sp}\n"
             "tspan = (initial_time, final_time)\n"
-        )
+        ) + (
+            "\n# the records of the fixed delays and samples, at the model's ticks\n"
+            "const _ticks = PySDTicks(initial_time, time_step)\n" if self._uses_ticks() else "")
+
+    def _euler_guard(self) -> Tuple[str, str]:
+        """The check that run_model starts with, and its definition: a model
+        with stocks exact only with Euler steps of TIME STEP (``_euler_only``)
+        refuses other solvers and steps, which would silently run another
+        model (a fixed delay as a chain of smooths, samples never taken)."""
+        if not self._euler_only:
+            return "", ""
+        parts = sorted(set(self._euler_only))
+        shown = ", ".join(parts[:5]) + (f" and {len(parts) - 5} more" if len(parts) > 5 else "")
+        shown = shown.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$")
+        definition = textwrap.dedent(f"""\
+            # {shown}: written as stocks that are exact only with Euler steps
+            # of TIME STEP.  Another solver or step would run another model.
+            function _check_euler(solver, dt)
+                nameof(typeof(solver)) === :Euler && isapprox(dt, time_step; rtol = 1e-9) && return
+                error("this model has {shown}, written as stocks that are exact only with " *
+                      "Euler steps of TIME STEP: run it with solver = Euler() and dt = time_step " *
+                      "(the default).  For other solvers, translate it with backend=\\"dsl\\".")
+            end
+
+            """)
+        return definition, "    _check_euler(solver, dt)\n"
 
     def _run_function(self) -> str:
-        if self.backend == "mtk":
-            return self._run_function_mtk()
-        ts = self.control_vals.get("time_step") or "time_step"
+        # data files read when the model runs
         has_tab = bool(self._tab_data_entries)
         tab_param = ", tab_data_files=String[], nc_data_files=String[]" if has_tab else ""
-        tab_load = (
-            "\n    isempty(tab_data_files) || _load_tab_data!(tab_data_files)"
-            "\n    isempty(nc_data_files) || _load_nc_data!(nc_data_files)"
-        ) if has_tab else ""
-        return textwrap.dedent(f"""\
-            prob = ODEProblem(rhs!, u0, tspan)
+        tab_load = ("\n    isempty(tab_data_files) || _load_tab_data!(tab_data_files)"
+                    "\n    isempty(nc_data_files) || _load_nc_data!(nc_data_files)") if has_tab else ""
+        if self._dynamic_controls():
+            # As Python PySD: Euler steps of the current TIME STEP until the
+            # time reaches the current FINAL TIME, saved every current SAVEPER
+            return textwrap.dedent("""\
+                u0_map = Dict(Symbolics.unwrap(k) => v for (k, v) in u0)
+                u0_full = isempty(unknowns(sys)) ? u0 :
+                    [x => get(u0_map, x, 0.0) for x in unknowns(sys)]
+                prob = ODEProblem(sys, u0_full, (_initial_time, Inf); build_initializeprob = false)
+                # their values at the start
+                tspan = (_initial_time, prob[final_time])
 
-            function run_model(; u0=u0, tspan=tspan, dt={ts}, solver=Euler(){tab_param}){tab_load}
-                prob_local = remake(prob; u0=u0, tspan=tspan)
-                solve(prob_local, solver; dt=dt, saveat=tspan[1]:dt:tspan[2], adaptive=false)
-            end
-            """)
+                # The control variables change during the run, so (as Python PySD)
+                # the model takes Euler steps of the current TIME STEP until the
+                # time reaches the current FINAL TIME, and saves every current
+                # SAVEPER from the initial time.
+                function run_model(; u0=u0_full, solver=Euler(){TAB_PARAM}){TAB_LOAD}
+                    isempty(unknowns(sys)) && return _run_without_stocks(solver)
+                    integ = init(remake(prob; u0=u0), solver; dt=prob[time_step], adaptive=false,
+                                 save_everystep=false, save_start=false, save_end=false)
+                    while true
+                        h = integ[time_step]
+                        prec = h * 1e-5
+                        elapsed = integ.t - _initial_time
+                        every = integ[saveper]
+                        if mod(elapsed, every) < prec || mod(-elapsed, every) < prec
+                            OrdinaryDiffEq.SciMLBase.savevalues!(integ, true)
+                        end
+                        integ.t + prec < integ[final_time] || break
+                        OrdinaryDiffEq.SciMLBase.set_proposed_dt!(integ, h)
+                        step!(integ)
+                    end
+                    return integ.sol
+                end
 
-    def _run_function_mtk(self) -> str:
+                # Without stocks there is nothing to step: the times from the
+                # settings, then the values there
+                const _settings = ModelingToolkit.SymbolicIndexingInterface.observed(
+                    sys, [time_step, saveper, final_time])
+                function _run_without_stocks(solver)
+                    t, ts = _initial_time, Float64[]
+                    while true
+                        h, every, stop = _settings(Float64[], prob.p, t)
+                        prec = h * 1e-5
+                        elapsed = t - _initial_time
+                        (mod(elapsed, every) < prec || mod(-elapsed, every) < prec) && push!(ts, t)
+                        t + prec < stop || break
+                        t += h
+                    end
+                    return solve(remake(prob; tspan=(_initial_time, t)), solver; dt=prob[time_step],
+                                 saveat=ts, adaptive=false)
+                end
+                """).replace("{TAB_PARAM}", tab_param).replace("{TAB_LOAD}", tab_load)
         ts = self.control_vals.get("time_step") or "time_step"
+        # The unknowns are matched to u0 by name (mtkcompile may
+        # reorder them, and may add unknowns from algebraic loops, which start
+        # at 0.0).  saveat is needed so that a system without unknowns is
+        # still saved at every step.
+        guard, check = self._euler_guard()
+        warn_def, warn_call = self._stepwise_guard()
+        guard, check = guard + warn_def, check + warn_call
+        if self._uses_ticks():
+            values = ", ".join(self._tick_records)
+            records = "\n".join(f"    pysd_record!(_ticks, {k}, v[{k}])"
+                                 for k in range(1, len(self._tick_records) + 1))
+            initials, first = "", ""
+            if self._tick_delays:
+                # the delays whose initial value is an expression, computed at
+                # the first tick only, which freezes it there
+                initials = ("const _initials = ModelingToolkit.SymbolicIndexingInterface.observed("
+                            f"sys, [{', '.join(self._tick_delays)}])\n")
+                first = "    pysd_at_first_tick(() -> _initials(u, p, t), _ticks)\n"
+            record = textwrap.dedent("""\
+                const _ticked = ModelingToolkit.SymbolicIndexingInterface.observed(sys, [{VALUES}])
+                {INITIALS}function _record_ticks!(u, t, p = prob.p)
+                    v = _ticked(u, p, t)
+                {RECORDS}
+                {FIRST}    return nothing
+                end
+                """).replace("{VALUES}", values).replace("{RECORDS}", records) \
+                .replace("{INITIALS}", initials).replace("{FIRST}", first) if self._tick_records else \
+                "_record_ticks!(u, t, p = prob.p) = nothing          # (nothing to record: switches on the time or random draws only)\n"
+            ticks = textwrap.dedent("""\
+                # Fixed delays and samples move at the model's ticks, every TIME STEP,
+                # as Vensim: a solver stops at each, where they are recorded from the
+                # state, and they are held in between.  With Euler steps of TIME STEP
+                # the values are Vensim's; other solvers run the same model.  A step
+                # that ends at a tick sees the time just before it (pysd_tick_time),
+                # so a switch on the time at a tick is exact.
+                {RECORD}_ticks_callback(t_final = final_time) =
+                    pysd_ticks_callback(_ticks, (u, t) -> _record_ticks!(u, t); t_final)
+                prob = remake(prob; callback = _ticks_callback())
+
+                """).replace("{RECORD}", record)
+            return textwrap.dedent(f"""\
+                u0_map = Dict(Symbolics.unwrap(k) => v for (k, v) in u0)
+                u0_full = isempty(unknowns(sys)) ? u0 :
+                    [x => get(u0_map, x, 0.0) for x in unknowns(sys)]
+                prob = ODEProblem(sys, u0_full, tspan; build_initializeprob = false)
+
+                """) + ticks + guard + textwrap.dedent(f"""\
+                function run_model(; u0=u0_full, tspan=tspan, dt={ts}, solver=Euler(){tab_param}, kwargs...){tab_load}
+                {{CHECK}}    prob_local = remake(prob; u0=u0, tspan=tspan, callback=_ticks_callback(tspan[2]))
+                    sol = solve(prob_local, solver; dt=dt, saveat=tspan[1]:dt:tspan[2], adaptive=false, kwargs...)
+                    pysd_free_ticks!(_ticks)
+                    return sol
+                end
+                """).replace("{CHECK}", check)
         return textwrap.dedent(f"""\
-            u0_dict = Dict(x => v for (x, v) in zip(unknowns(sys), u0))
-            u0_full = [get(u0_dict, x, 0.0) for x in unknowns(sys)]
+            u0_map = Dict(Symbolics.unwrap(k) => v for (k, v) in u0)
+            u0_full = isempty(unknowns(sys)) ? u0 :
+                [x => get(u0_map, x, 0.0) for x in unknowns(sys)]
             prob = ODEProblem(sys, u0_full, tspan; build_initializeprob = false)
 
-            function run_model(; u0=u0_full, tspan=tspan, dt={ts}, solver=Euler())
-                prob_local = remake(prob; u0=u0, tspan=tspan)
+            {{GUARD}}function run_model(; u0=u0_full, tspan=tspan, dt={ts}, solver=Euler(){tab_param}){tab_load}
+            {{CHECK}}    prob_local = remake(prob; u0=u0, tspan=tspan)
                 solve(prob_local, solver; dt=dt, saveat=tspan[1]:dt:tspan[2], adaptive=false)
             end
-            """)
+            """).replace("{GUARD}", guard).replace("{CHECK}", check)
 
     def _entrypoint_block(self) -> str:
-        """Generate the top-level calls that run the model and save results."""
+        """Generate the calls that run the model and save results.
+
+        They only run when the file is executed (``julia model.jl``), so
+        ``include("model.jl")`` defines the model without simulating it.
+        """
         nc_name = f"{self.model_name}_results.nc"
-        if self.backend == "mtk":
-            save_call = f'save_results(sol, sys, _dim_labels, joinpath(@__DIR__, "{nc_name}"))'
-        else:
-            save_call = f'save_results(sol, _state_map, _dim_labels, joinpath(@__DIR__, "{nc_name}"))'
+        save_call = f'save_results(sol, sys, _dim_labels, joinpath(@__DIR__, "{nc_name}"))'
         return textwrap.dedent(f"""\
-            println("Running model…")
-            sol = run_model()
-            println("Saving results to {nc_name}…")
-            {save_call}
-            println("Done.")
+            if abspath(PROGRAM_FILE) == @__FILE__
+                println("Running model…")
+                sol = run_model()
+                println("Saving results to {nc_name}…")
+                {save_call}
+                println("Done.")
+            end
             """)
 
     def _dim_labels_block(self) -> str:
@@ -4843,80 +4888,32 @@ class JuliaSectionBuilder:
             entry_lines.append(f'    "{dim_name}" => [{labels_jl}],')
         return "const _dim_labels = Dict(\n" + "\n".join(entry_lines) + "\n)\n"
 
-    def _state_map_block(self) -> str:
-        """Emit ``const _state_map`` for ODE backend.
-
-        Each entry is ``(name, start_index, [dim_names])``.
-        """
-        if not self.u0_entries:
-            return "const _state_map = Tuple{String,Int,Vector{String}}[]\n"
-
-        # Parse u0_entries to collect (base_name, size) in order
-        stock_order: List[str] = []
-        stock_sizes: Dict[str, int] = {}
-        for entry in self.u0_entries:
-            lhs = entry.split("=>")[0].strip()
-            base = lhs.split("[")[0]
-            if base not in stock_sizes:
-                stock_order.append(base)
-                stock_sizes[base] = 0
-            stock_sizes[base] += 1
-
-        lines = ["const _state_map = ["]
-        idx = 1
-        for name in stock_order:
-            size = stock_sizes[name]
-            dim_names = self._var_dims.get(name, [])
-            dims_jl = ", ".join(f'"{d}"' for d in dim_names)
-            lines.append(f'    ("{name}", {idx}, String[{dims_jl}]),')
-            idx += size
-        lines.append("]")
-        return "\n".join(lines) + "\n"
-
-    def _save_results_function(self) -> str:
-        """Emit _dim_labels (and _state_map for ODE) so PySD.save_results can be called."""
-        parts = [self._dim_labels_block()]
-        if self.backend == "ode":
-            parts.append(self._state_map_block())
-        return "".join(parts)
-
     def _system_block(self) -> str:
-        if self.backend == "mtk":
-            return (
-                "@named sys = ODESystem(eqs, t)\n"
-                "sys = structural_simplify(sys)\n"
-            )
-        return ""
-
-    def _macro_includes_block(self) -> str:
-        """Return ``include(...)`` statements for macro companion files."""
-        if not self._macro_companion_paths:
-            return ""
-        lines = [
-            f'include(joinpath(@__DIR__, "{p.name}"))'
-            for p in self._macro_companion_paths
-        ]
-        return "\n# Macro companion files\n" + "\n".join(lines) + "\n"
+        return (
+            "@named sys = System(eqs, t)\n"
+            "sys = mtkcompile(sys)\n"
+        )
 
     def _full_file_content(self, equations: List[str]) -> str:
         needs_di = bool(self.lookup_const_decls)
+        equations_block = self._equations_block(equations)
+        u0_block = self._u0_block()
         return "".join([
             self._file_header(extra_packages=needs_di),
             self._helpers_block(),
             self._tab_data_block(),
             self._lookup_block(),
-            self._macro_includes_block(),
             self._declarations_block(),
             self._control_block(),
             "\n",
-            self._equations_block(equations),
+            equations_block,
             "\n",
-            self._u0_block(),
+            u0_block,
             "\n",
             self._system_block(),
             "\n",
             self._run_function(),
-            self._save_results_function(),
+            self._dim_labels_block(),
             self._entrypoint_block(),
         ])
 
@@ -4961,7 +4958,7 @@ class JuliaSectionBuilder:
             self._system_block(),
             "\n",
             self._run_function(),
-            self._save_results_function(),
+            self._dim_labels_block(),
             self._entrypoint_block(),
         ])
 
@@ -4978,6 +4975,26 @@ def _path_to_eq_var(path: Path) -> str:
     name = re.sub(r"[^a-z0-9_]", "_", name.lower())
     name = re.sub(r"_+", "_", name).strip("_")
     return f"{name}_eqs"
+
+
+_ELEMENT_LHS = re.compile(r"^(D\()?\w+\[[0-9, ]+\]\)?$")
+
+
+def _last_definitions(elem: "AbstractElement", eqs: List[str]) -> List[str]:
+    """The equations of a variable whose definitions overlap, each element
+    with its last definition only (an element defined twice would make the
+    system overdetermined).  Only equations for one element each are
+    checked: the parts of a variable are written that way."""
+    def element(eq):
+        lhs = eq.split(" ~ ", 1)[0].strip()
+        return lhs if _ELEMENT_LHS.match(lhs) else None
+    last = {element(eq): pos for pos, eq in enumerate(eqs)}
+    kept = [eq for pos, eq in enumerate(eqs)
+            if element(eq) is None or last[element(eq)] == pos]
+    if len(kept) < len(eqs):
+        warn(f"'{elem.name}' defines some elements more than once: "
+             "the last definition is used.")
+    return kept
 
 
 def _format_julia_value(data) -> str:

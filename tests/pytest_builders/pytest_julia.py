@@ -12,8 +12,11 @@ Tests are organised into classes that mirror the modules they exercise:
 * ``TestModularBuild``            — modular file generation
 * ``TestTranslateToJulia``        — pysd.translate_to_julia entry point
 """
+import re
+import itertools
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from pysd.builders.julia.namespace import JuliaNamespaceManager, JULIA_KEYWORDS
@@ -25,7 +28,11 @@ from pysd.builders.julia.julia_expressions_builder import (
     format_vector,
     lookup_interpolation_code,
 )
+from pysd.builders.julia.macro_inliner import inline_macros
 from pysd.builders.julia.julia_model_builder import (
+    expand_subscript_ranges,
+    _cell_blocks,
+    _cell_block,
     JuliaModelBuilder,
     JuliaSectionBuilder,
     _path_to_eq_var,
@@ -72,6 +79,17 @@ from pysd.translators.structures.abstract_model import (
 # ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------
+
+
+_REPO = Path(__file__).resolve().parents[2]
+
+
+@pytest.fixture(autouse=True)
+def _in_tmp_path(tmp_path, monkeypatch):
+    """The sections here have a relative path: what they write goes to a
+    temporary folder, not to the folder the tests run from."""
+    monkeypatch.chdir(tmp_path)
+
 
 def _make_section(
     elements=None,
@@ -156,11 +174,11 @@ def _make_data_element(name, ast):
 
 
 def _section_builder_from_elements(elements, path=None, split=False, views_dict=None,
-                                   subscripts=(), backend="ode"):
+                                   subscripts=()):
     section = _make_section(elements, path=path or Path("test_model.mdl"),
                             split=split, views_dict=views_dict,
                             subscripts=subscripts)
-    return JuliaSectionBuilder(section, backend=backend)
+    return JuliaSectionBuilder(section)
 
 
 def _visitor_with_namespace(names=None):
@@ -485,18 +503,17 @@ class TestJuliaASTVisitor:
 
     @pytest.mark.parametrize("vensim_name,julia_name", [
         ("ABS", "abs"),
-        ("EXP", "exp"),
-        ("LN", "log"),
-        ("SQRT", "sqrt"),
-        ("SIN", "sin"),
-        ("COS", "cos"),
-        ("TAN", "tan"),
-        ("ARCSIN", "asin"),
-        ("ARCCOS", "acos"),
-        ("ARCTAN", "atan"),
+        ("EXP", "PythonMath.exp"),   # the C maths library, as Python
+        ("LN", "PythonMath.log"),    # NaN out of the domain, as numpy
+        ("SQRT", "PythonMath.sqrt"),
+        ("SIN", "PythonMath.sin"),
+        ("COS", "PythonMath.cos"),
+        ("TAN", "PythonMath.tan"),
+        ("ARCSIN", "PythonMath.asin"),
+        ("ARCCOS", "PythonMath.acos"),
+        ("ARCTAN", "PythonMath.atan"),
         ("MIN", "min"),
         ("MAX", "max"),
-        ("MODULO", "mod"),
         ("INTEGER", "trunc"),
     ])
     def test_builtin_functions(self, vensim_name, julia_name):
@@ -535,9 +552,10 @@ class TestJuliaASTVisitor:
             function=ReferenceStructure(reference="SOME_UNKNOWN_FUNC"),
             arguments=(1.0,),
         )
-        with pytest.warns(UserWarning, match="Unknown Vensim function"):
+        # as Python PySD: a warning, and a call that stops the model, naming it
+        with pytest.warns(UserWarning, match="SOME UNKNOWN FUNC.*will crash"):
             result = v.visit(node)
-        assert "some_unknown_func" in result
+        assert result == 'pysd_not_implemented("SOME UNKNOWN FUNC", 1.0)'
 
     # --- helper functions registered in needed_helpers ----------------------
 
@@ -589,7 +607,7 @@ class TestJuliaASTVisitor:
             arguments=(1.0,),
         )
         result = v.visit(node)
-        assert result == "sinh(1.0)"
+        assert result == "PythonMath.sinh(1.0)"
 
     def test_cosh_maps_directly(self):
         v, *_ = _visitor_with_namespace()
@@ -598,7 +616,7 @@ class TestJuliaASTVisitor:
             arguments=(1.0,),
         )
         result = v.visit(node)
-        assert result == "cosh(1.0)"
+        assert result == "PythonMath.cosh(1.0)"
 
     def test_tanh_maps_directly(self):
         v, *_ = _visitor_with_namespace()
@@ -609,7 +627,7 @@ class TestJuliaASTVisitor:
         result = v.visit(node)
         assert result == "tanh(1.0)"
 
-    def test_quantum_pulls_in_trunc(self):
+    def test_quantum_is_a_helper(self):
         v, _, _, needed = _visitor_with_namespace()
         node = CallStructure(
             function=ReferenceStructure(reference="quantum"),
@@ -618,7 +636,23 @@ class TestJuliaASTVisitor:
         result = v.visit(node)
         assert "pysd_quantum" in result
         assert "pysd_quantum" in needed
-        assert "pysd_trunc" in needed
+
+    def test_integer_is_julias_trunc(self):
+        v, *_ = _visitor_with_namespace()
+        node = CallStructure(function=ReferenceStructure(reference="integer"), arguments=(-2.5,))
+        assert v.visit(node) == "trunc(-2.5)"
+
+    def test_integer_in_symbolic_equations(self):
+        """Symbolics has no trunc: toward zero, of floor and ceil (MTK)."""
+        v, *_ = _visitor_with_namespace()
+        v.symbolic = True
+        node = CallStructure(function=ReferenceStructure(reference="integer"), arguments=(-2.5,))
+        assert v.visit(node) == "ifelse(-2.5 < 0, ceil(-2.5), floor(-2.5))"
+
+    def test_log_with_a_base_is_a_quotient_of_logarithms(self):
+        v, *_ = _visitor_with_namespace()
+        node = CallStructure(function=ReferenceStructure(reference="log"), arguments=(8.0, 2.0))
+        assert v.visit(node) == "(PythonMath.log(8.0) / PythonMath.log(2.0))"
 
     def test_random_uniform_registered(self):
         v, _, _, needed = _visitor_with_namespace()
@@ -627,8 +661,9 @@ class TestJuliaASTVisitor:
             arguments=(0.0, 1.0, 42.0),
         )
         result = v.visit(node)
-        assert "pysd_random_uniform" in result
-        assert "pysd_random_uniform" in needed
+        # a variable of its own, drawn once per tick (the model builder writes it)
+        assert result == "_rnd0"
+        assert v.namespace.pending_random == [("_rnd0", "pysd_random_uniform", ["0.0", "1.0", "42.0"], {})]
 
     def test_vector_sort_order_registered(self):
         v, _, _, needed = _visitor_with_namespace()
@@ -640,14 +675,13 @@ class TestJuliaASTVisitor:
         assert "pysd_vector_sort_order" in result
         assert "pysd_vector_sort_order" in needed
 
-    def test_get_time_value_prepends_t(self):
+    def test_get_time_value_is_current_time_plus_offset(self):
         v, *_ = _visitor_with_namespace()
         node = CallStructure(
             function=ReferenceStructure(reference="get_time_value"),
-            arguments=(1.0, 2.0, 3.0),
+            arguments=(0, 2.0, 0),
         )
-        result = v.visit(node)
-        assert result.startswith("pysd_get_time_value(t,")
+        assert v.visit(node) == "(t + 2.0)"
 
     def test_xpulse_prepends_t(self):
         v, *_ = _visitor_with_namespace()
@@ -657,6 +691,15 @@ class TestJuliaASTVisitor:
         )
         result = v.visit(node)
         assert result.startswith("pysd_xpulse(t,")
+
+    def test_xpulse_passes_time_step(self):
+        """XMILE PULSE gives magnitude / time_step during one step: PySD.jl needs time_step."""
+        v, *_ = _visitor_with_namespace()
+        node = CallStructure(function=ReferenceStructure(reference="Xpulse"), arguments=(10.0, 5.0))
+        assert v.visit(node) == "pysd_xpulse(t, 10.0, 5.0, time_step)"
+        node = CallStructure(function=ReferenceStructure(reference="Xpulse_train"),
+                             arguments=(10.0, 3.0, 5.0))
+        assert v.visit(node) == "pysd_xpulse_train(t, 10.0, 3.0, 5.0, time_step)"
 
     def test_xramp_prepends_t(self):
         v, *_ = _visitor_with_namespace()
@@ -713,6 +756,16 @@ class TestJuliaASTVisitor:
         )
         result = v.visit(node)
         assert "input" in result
+
+    def test_call_to_a_macro_without_warning(self):
+        """A call to a Vensim macro is written with the macro's Julia name."""
+        import warnings
+        v = JuliaASTVisitor(JuliaNamespaceManager(), InlineLookupRegistry(), set(),
+                            macro_names={"my_macro"})
+        node = CallStructure(function=ReferenceStructure("My Macro"), arguments=(1.0, 2.0))
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            assert v.visit(node) == "my_macro(1.0, 2.0)"
 
     def test_with_extra_subs_propagates_macro_names(self):
         ns = JuliaNamespaceManager()
@@ -918,40 +971,42 @@ class TestJuliaModelBuilder:
 
     def test_output_contains_using_mtk(self, tmp_path):
         model = self._minimal_model(tmp_path)
-        path = JuliaModelBuilder(model, backend="mtk").build_model()
+        path = JuliaModelBuilder(model).build_model()
         content = path.read_text()
         assert "using ModelingToolkit" in content
 
     def test_output_contains_stock_declaration(self, tmp_path):
         model = self._minimal_model(tmp_path)
-        path = JuliaModelBuilder(model, backend="mtk").build_model()
+        path = JuliaModelBuilder(model).build_model()
         content = path.read_text()
         assert "@variables population(t)" in content
+        # mtkcompile keeps stocks as unknowns (u0 is matched to them by name)
+        assert "@variables population(t) [irreducible = true]" in content
 
     def test_output_contains_parameter_declaration(self, tmp_path):
         model = self._minimal_model(tmp_path)
-        path = JuliaModelBuilder(model, backend="mtk").build_model()
+        path = JuliaModelBuilder(model).build_model()
         content = path.read_text()
         assert "@parameters birth_rate = 0.03" in content
 
     def test_output_contains_ode_equation(self, tmp_path):
         model = self._minimal_model(tmp_path)
-        path = JuliaModelBuilder(model, backend="mtk").build_model()
+        path = JuliaModelBuilder(model).build_model()
         content = path.read_text()
         assert "D(population)" in content
 
     def test_output_contains_u0(self, tmp_path):
         model = self._minimal_model(tmp_path)
-        path = JuliaModelBuilder(model, backend="mtk").build_model()
+        path = JuliaModelBuilder(model).build_model()
         content = path.read_text()
         assert "population => 1000.0" in content
 
     def test_output_contains_ode_system(self, tmp_path):
         model = self._minimal_model(tmp_path)
-        path = JuliaModelBuilder(model, backend="mtk").build_model()
+        path = JuliaModelBuilder(model).build_model()
         content = path.read_text()
-        assert "ODESystem" in content
-        assert "structural_simplify" in content
+        assert "System(eqs, t)" in content
+        assert "mtkcompile" in content
 
     def test_output_contains_run_model_function(self, tmp_path):
         model = self._minimal_model(tmp_path)
@@ -962,15 +1017,15 @@ class TestJuliaModelBuilder:
     def test_run_model_skips_initializeprob(self, tmp_path):
         """run_model must skip MTK's initialization system (build_initializeprob=false)
         and fill missing state variables with 0.0 via unknowns(sys). After
-        structural_simplify, MTK may promote algebraic-loop variables to state
+        mtkcompile, MTK may promote algebraic-loop variables to state
         variables with no explicit u0 entry; iterating unknowns(sys) ensures all
         are covered. The initialization system itself OOMs on large models."""
         model = self._minimal_model(tmp_path)
-        path = JuliaModelBuilder(model, backend="mtk").build_model()
+        path = JuliaModelBuilder(model).build_model()
         content = path.read_text()
         assert "build_initializeprob = false" in content
         assert "unknowns(sys)" in content
-        assert "get(u0_dict, x, 0.0)" in content
+        assert "get(u0_map, x, 0.0)" in content
 
     def test_output_contains_entrypoint_invocations(self, tmp_path):
         """Generated script must actually call run_model() and save_results() so
@@ -1026,7 +1081,7 @@ class TestJuliaModelBuilder:
             original_path=tmp_path / "param_u0_model.mdl",
             sections=(section,),
         )
-        content = JuliaModelBuilder(model, backend="mtk").build_model().read_text()
+        content = JuliaModelBuilder(model).build_model().read_text()
         # bare param reference → inlined
         assert "s => 5.0" in content
         assert "s => k" not in content
@@ -1130,12 +1185,12 @@ class TestModularBuild:
 
     def test_main_file_created(self, tmp_path):
         model = self._two_view_model(tmp_path)
-        path = JuliaModelBuilder(model, backend="mtk").build_model()
+        path = JuliaModelBuilder(model).build_model()
         assert path.exists()
 
     def test_module_files_created(self, tmp_path):
         model = self._two_view_model(tmp_path)
-        JuliaModelBuilder(model, backend="mtk").build_model()
+        JuliaModelBuilder(model).build_model()
         modules_dir = tmp_path / "modules_split_model"
         assert modules_dir.exists()
         jl_files = list(modules_dir.glob("*.jl"))
@@ -1143,20 +1198,20 @@ class TestModularBuild:
 
     def test_main_file_has_include_statements(self, tmp_path):
         model = self._two_view_model(tmp_path)
-        path = JuliaModelBuilder(model, backend="mtk").build_model()
+        path = JuliaModelBuilder(model).build_model()
         content = path.read_text()
         assert "include(" in content
 
     def test_main_file_concatenates_eq_vectors(self, tmp_path):
         model = self._two_view_model(tmp_path)
-        path = JuliaModelBuilder(model, backend="mtk").build_model()
+        path = JuliaModelBuilder(model).build_model()
         content = path.read_text()
         # The main file should reference the module equation vectors
         assert "eqs = [" in content
 
     def test_module_files_contain_eq_var(self, tmp_path):
         model = self._two_view_model(tmp_path)
-        JuliaModelBuilder(model, backend="mtk").build_model()
+        JuliaModelBuilder(model).build_model()
         modules_dir = tmp_path / "modules_split_model"
         for jl_file in modules_dir.glob("*.jl"):
             content = jl_file.read_text()
@@ -1165,7 +1220,7 @@ class TestModularBuild:
     def test_all_declarations_in_main_file(self, tmp_path):
         """Variable declarations must be in main file so modules can reference them."""
         model = self._two_view_model(tmp_path)
-        path = JuliaModelBuilder(model, backend="mtk").build_model()
+        path = JuliaModelBuilder(model).build_model()
         content = path.read_text()
         assert "@variables population(t)" in content
         assert "@variables capital(t)" in content
@@ -1199,12 +1254,12 @@ class TestTranslateToJulia:
         fake.write_text("dummy")
         from pysd import translate_to_julia
         with pytest.raises(ValueError, match="Unsupported model format"):
-            translate_to_julia(fake)
+            translate_to_julia(fake, backend="mtk")
 
     def test_vensim_model_produces_jl_file(self, tmp_path):
         """End-to-end smoke test with the split_model fixture."""
         import shutil
-        src = Path("tests/more-tests/split_model/test_split_model.mdl")
+        src = _REPO.joinpath("tests/more-tests/split_model/test_split_model.mdl")
         if not src.exists():
             pytest.skip("test-models submodule not checked out")
 
@@ -1212,12 +1267,12 @@ class TestTranslateToJulia:
         shutil.copy(src, dst)
 
         from pysd import translate_to_julia
-        path = translate_to_julia(dst)
+        path = translate_to_julia(dst, backend="mtk")
         assert path.exists()
         assert path.suffix == ".jl"
         content = path.read_text()
-        assert "using OrdinaryDiffEq" in content
-        assert "function rhs!" in content
+        assert "using ModelingToolkit, OrdinaryDiffEq" in content
+        assert "@named sys = System(eqs, t)" in content
         assert "run_model" in content
 
 
@@ -1280,11 +1335,11 @@ class TestJuliaASTVisitorExtended:
         result = v.visit(node)
         assert result == "0.0"
 
-    def test_unknown_node_warns_and_returns_zero(self):
+    def test_unknown_node_warns_and_stops_the_model(self):
         v, *_ = _visitor_with_namespace()
-        with pytest.warns(UserWarning, match="Unsupported AST node type"):
+        with pytest.warns(UserWarning, match="'object'.*will crash"):
             result = v.visit(object())
-        assert result == "0.0"
+        assert result == 'pysd_not_implemented("object")'
 
     def test_unary_not(self):
         v, *_ = _visitor_with_namespace()
@@ -1412,8 +1467,7 @@ class TestJuliaASTVisitorExtended:
         """SUM(f[dim!](t)) where f is a subscripted lookup must produce a single
         comprehension sum([f(_ii0, t) for _ii0 in 1:N_DIM]), not a nested one.
 
-        Regression for the pymedeas world model: historic_labour_compensation_share
-        was generated as sum([[f(_ii0,t) for _ii0 in 1:N] for _ii0 in 1:N]).
+        Regression: a SUM over a subscripted lookup was generated as sum([[f(_ii0,t) for _ii0 in 1:N] for _ii0 in 1:N]).
         """
         ns = JuliaNamespaceManager()
         ns.add_to_namespace("historic_labour_compensation")
@@ -1438,7 +1492,7 @@ class TestJuliaASTVisitorExtended:
             ],
         )
         result = v.visit(node)
-        assert result == "sum([historic_labour_compensation(_ii0, t) for _ii0 in 1:N_SECTORS])"
+        assert result == "pysd_sum(historic_labour_compensation(_ii0, t) for _ii0 in 1:N_SECTORS)"
 
 
 # ===========================================================================
@@ -1661,21 +1715,19 @@ class TestJuliaSectionBuilderInitial:
 
 class TestJuliaSectionBuilderExpansions:
 
-    def test_delay_fixed_expands(self):
-        """DELAY FIXED with literal delay=2, time_step=1 → N=2 pipeline stages."""
+    def test_delay_fixed_expands_to_tick_records(self):
+        """DELAY FIXED with delay=2, time_step=1 → the input recorded at the
+        ticks, read 2 ticks later."""
         ast = DelayFixedStructure(input=5.0, delay_time=2.0, initial=5.0)
         comp = AbstractComponent(subscripts=[[], []], ast=ast)
         elem = AbstractElement(name="Delayed Fixed", components=[comp])
         sb = _section_builder_from_elements([elem])
         sb.build_section()
         all_eqs = [e for eqs, _ in sb.built_elements.values() for e in eqs]
-        # New pipeline uses _df_pipe_k_delayed_fixed naming
-        assert any("_df_pipe_" in e for e in all_eqs), \
-            "DELAY FIXED must emit pipeline stages"
-        assert any("delayed_fixed ~" in e for e in all_eqs), \
-            "DELAY FIXED must assign the output identifier"
-        assert any("_df_pipe_" in d for d in sb.stock_decls), \
-            "Pipeline stages must appear in stock_decls"
+        assert "_df_in_delayed_fixed ~ 5.0" in all_eqs
+        assert "delayed_fixed ~ pysd_fixed_delay(PySDRecord(_ticks, 1, 2), 5.0, t)" in all_eqs
+        assert sb._tick_records == ["_df_in_delayed_fixed"]
+        assert not any("_df_pipe_" in d for d in sb.stock_decls)
 
     def test_delay_fixed_dynamic_fallback_guards_division_by_zero(self):
         """DELAY FIXED with dynamic (non-constant) delay time falls back to a
@@ -1706,6 +1758,29 @@ class TestJuliaSectionBuilderExpansions:
         assert "eps(Float64)" in fallback_eq, (
             f"Fallback must clamp with eps(Float64), but got: {fallback_eq!r}"
         )
+
+    def test_delay_fixed_dynamic_fallback_subscripted(self):
+        """A subscripted DELAY FIXED with a delay time known only at run time:
+        one first-order ODE per element, with its initial value."""
+        import warnings
+        sr = _make_subscript_range("sector", ["A", "B"])
+        delay_ast = DelayFixedStructure(
+            input=ReferenceStructure("input_var"),
+            delay_time=ReferenceStructure("delay_var"),
+            initial=5.0,
+        )
+        comp = AbstractComponent(subscripts=[["sector"], []], ast=delay_ast)
+        elem = AbstractElement(name="Out", components=[comp])
+        sb = _section_builder_from_elements([elem], subscripts=[sr])
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            sb.build_section()
+        assert any("falling back to first-order ODE" in str(w.message) for w in caught)
+        all_eqs = [e for eqs, _ in sb.built_elements.values() for e in eqs]
+        assert any(e.startswith("[D(_df_out[_i0]) ~ (") and "eps(Float64)" in e
+                   and "for _i0 in 1:N_SECTOR" in e for e in all_eqs), all_eqs
+        assert any(e.startswith("[out[_i0] ~ _df_out[_i0]") for e in all_eqs), all_eqs
+        assert "_df_out[1] => 5.0" in sb.u0_entries and "_df_out[2] => 5.0" in sb.u0_entries
 
     def test_delay_n_variable_order_uses_initial_value(self):
         """DELAY N whose order is a time-varying expression (e.g. 2 + STEP(1, 10))
@@ -1764,16 +1839,16 @@ class TestJuliaSectionBuilderExpansions:
         assert any("_sm_forecast_out" in e for e in all_eqs)
         assert any("forecast_out ~" in e for e in all_eqs)
 
-    def test_sample_if_true_expands(self):
-        ts_elem = _make_control_element("TIME STEP", 0.25)
+    def test_sample_if_true_expands_to_a_tick_record(self):
+        """The sample's value recorded at the ticks, held in between."""
         ast = SampleIfTrueStructure(condition=1.0, input=5.0, initial=5.0)
         comp = AbstractComponent(subscripts=[[], []], ast=ast)
         elem = AbstractElement(name="Sample Out", components=[comp])
-        sb = _section_builder_from_elements([ts_elem, elem])
+        sb = _section_builder_from_elements([elem])
         sb.build_section()
         all_eqs = [e for eqs, _ in sb.built_elements.values() for e in eqs]
-        assert any("_sit_sample_out" in e for e in all_eqs)
-        assert any("sample_out ~" in e for e in all_eqs)
+        assert "sample_out ~ pysd_sampled(PySDRecord(_ticks, 1, 0), 1.0, 5.0, 5.0, t)" in all_eqs
+        assert sb._tick_records == ["sample_out"]
 
     def test_allocate_available_emits_helper_call(self):
         ast = AllocateAvailableStructure(
@@ -1845,11 +1920,11 @@ class TestJuliaSectionBuilderUnsupported:
         ast = DataStructure()
         comp = AbstractComponent(subscripts=[[], []], ast=ast)
         elem = AbstractElement(name="Data Var", components=[comp])
-        with pytest.warns(UserWarning, match="not supported"):
+        with pytest.warns(UserWarning, match="DataStructure.*will crash"):
             sb = _section_builder_from_elements([elem])
             sb.build_section()
         all_eqs = [e for eqs, _ in sb.built_elements.values() for e in eqs]
-        assert any("UNSUPPORTED" in e for e in all_eqs)
+        assert any('pysd_not_implemented("DataStructure (Data Var)")' in e for e in all_eqs)
 
     def test_abstract_data_with_data_structure_emits_tab_val(self):
         """AbstractData + DataStructure emits _tab_val call (tab-file read), no warning."""
@@ -2162,7 +2237,9 @@ class TestJuliaFileGeneration:
         sb.lookup_func_decls.append("lut(x) = lut_itp(x)")
         sb.lookup_register_decls.append("@register_symbolic lut(x::Real)")
         block = sb._lookup_block()
-        assert "LinearInterpolation" in block
+        assert "const lut_itp = LinearInterpolation([1.0], [0.0])" in block
+        assert "lut(x) = lut_itp(x)" in block
+        assert "@register_symbolic lut(x::Real)" in block
 
     def test_declarations_block_includes_subs_constants(self, tmp_path):
         sr = _make_subscript_range("energy_type", ["H", "S"])
@@ -2185,12 +2262,6 @@ class TestJuliaFileGeneration:
         assert "Subscript dimension sizes" in block
 
     def test_equations_block_empty(self, tmp_path):
-        sb = self._minimal_sb(tmp_path)
-        block = sb._equations_block([])
-        assert "function rhs!" in block
-        assert "function observe" in block
-
-    def test_equations_block_empty_mtk(self, tmp_path):
         stock = _make_stock_element("S", 1.0, 10.0)
         controls = [
             _make_control_element("INITIAL TIME", 0.0),
@@ -2199,19 +2270,13 @@ class TestJuliaFileGeneration:
             _make_control_element("SAVEPER", 1.0),
         ]
         sb = _section_builder_from_elements(
-            [stock] + controls, path=tmp_path / "m.mdl", backend="mtk"
+            [stock] + controls, path=tmp_path / "m.mdl"
         )
         sb.build_section()
         block = sb._equations_block([])
         assert block == "eqs = Equation[]\n"
 
     def test_u0_block_empty(self, tmp_path):
-        sb = self._minimal_sb(tmp_path)
-        sb.u0_entries.clear()
-        block = sb._u0_block()
-        assert block == "u0 = Float64[]\n"
-
-    def test_u0_block_empty_mtk(self, tmp_path):
         stock = _make_stock_element("S", 1.0, 10.0)
         controls = [
             _make_control_element("INITIAL TIME", 0.0),
@@ -2220,19 +2285,17 @@ class TestJuliaFileGeneration:
             _make_control_element("SAVEPER", 1.0),
         ]
         sb = _section_builder_from_elements(
-            [stock] + controls, path=tmp_path / "m.mdl", backend="mtk"
+            [stock] + controls, path=tmp_path / "m.mdl"
         )
         sb.build_section()
         sb.u0_entries.clear()
         block = sb._u0_block()
-        assert block == "u0 = []\n"
+        assert block == "u0 = Pair{Num, Float64}[]\n"
 
     def test_ext_const_in_declarations_block(self, tmp_path):
         sb = self._minimal_sb(tmp_path)
         sb.ext_const_decls.append("const big_array = [1.0, 2.0]")
-        block = sb._declarations_block()
-        assert "External constants" in block
-        assert "big_array" in block
+        assert "const big_array = pysd_safe([1.0, 2.0])" in sb._declarations_block()
 
 
 # ===========================================================================
@@ -2260,7 +2323,7 @@ class TestModularBuildExtended:
         )
         model = AbstractModel(original_path=tmp_path / "m.mdl", sections=(section,))
         with pytest.warns(UserWarning, match="not declared in any view"):
-            JuliaModelBuilder(model, backend="mtk").build_model()
+            JuliaModelBuilder(model).build_model()
 
     def test_view_with_only_control_vars_skipped(self, tmp_path):
         """A view containing only control variables produces no module file."""
@@ -2281,7 +2344,7 @@ class TestModularBuildExtended:
         )
         model = AbstractModel(original_path=tmp_path / "ctrl_model.mdl",
                                sections=(section,))
-        JuliaModelBuilder(model, backend="mtk").build_model()
+        JuliaModelBuilder(model).build_model()
         modules_dir = tmp_path / "modules_ctrl_model"
         jl_files = list(modules_dir.glob("*.jl"))
         assert len(jl_files) == 1  # Only "Main", not "Controls"
@@ -2310,32 +2373,10 @@ class TestModularBuildExtended:
         )
         model = AbstractModel(original_path=tmp_path / "nested.mdl",
                                sections=(section,))
-        JuliaModelBuilder(model, backend="mtk").build_model()
+        JuliaModelBuilder(model).build_model()
         modules_dir = tmp_path / "modules_nested"
         jl_files = list(modules_dir.rglob("*.jl"))
         assert len(jl_files) == 2
-
-    def test_split_views_with_ode_backend_raises_error(self, tmp_path):
-        # split_views=True is only supported for the MTK backend.
-        # Combining it with backend="ode" must raise a clear error.
-        pop = _make_stock_element("Population", 1.0, 100.0)
-        controls = [
-            _make_control_element("INITIAL TIME", 0.0),
-            _make_control_element("FINAL TIME", 10.0),
-            _make_control_element("TIME STEP", 1.0),
-            _make_control_element("SAVEPER", 1.0),
-        ]
-        views_dict = {"Sector A": {"Population"}}
-        section = _make_section(
-            elements=[pop] + controls,
-            path=tmp_path / "m.mdl",
-            split=True,
-            views_dict=views_dict,
-        )
-        sb = JuliaSectionBuilder(section, backend="ode")
-        with pytest.raises(ValueError, match="split_views"):
-            sb.build_section()
-
 
 # ===========================================================================
 # _format_julia_value utility
@@ -2521,9 +2562,9 @@ class TestCoverageGaps:
         loop dimension but with a different name), the expression visitor should
         resolve it to the current loop variable — not drop it.
 
-        Regression for pymedeas world model:
-          ia_matrix[sectors, sectors1] with active_subs {sectors:_i0, sectors1:_i1}
-          RHS: historic_ia_matrix[year2009, sectors_a_matrix, sectors_a_matrix1]
+        Regression:
+          m[rows, cols] with active_subs {rows:_i0, cols:_i1}
+          RHS: hist_m[year1, rows_b, cols_b]
           Expected: historic_ia_matrix[15, _i0, _i1]
           Broken:   historic_ia_matrix[15]  (sectors_a_matrix dropped)
         """
@@ -2578,9 +2619,9 @@ class TestCoverageGaps:
         """GET DATA / LOOKUPS variables referenced with explicit subscripts must
         use function-call syntax f(idx, t), NOT array-indexing syntax f[idx].
 
-        Regression for pymedeas world model:
-          invest_res_elec[res_elec] ~ ... * invest_cost_res_elec[res_elec]
-        where invest_cost_res_elec IS a GET_DIRECT_DATA lookup.
+        Regression:
+          invest[tech] ~ ... * invest_cost[tech]
+        where invest_cost IS a GET_DIRECT_DATA lookup.
         Expected: invest_cost_res_elec(_i0, t)
         Broken:   invest_cost_res_elec[_i0]   (MethodError at model load)
         """
@@ -2611,7 +2652,7 @@ class TestCoverageGaps:
         index must come from the variable's OWN dimension, not from a larger
         parent dimension that also contains the same element.
 
-        Regression for pymedeas world model:
+        Regression:
           final_sources        = [electricity, heat, liquids, gases, solids]  (size 5)
           matter_final_sources = [liquids, gases, solids]                     (size 3)
           potential_fe_gen[matter_final_sources]  (declared over sub-range)
@@ -2651,7 +2692,7 @@ class TestCoverageGaps:
         the variable's OWN declared dimension — and that index must appear in the
         generated comprehension alongside the aggregation loop variable.
 
-        Regression for pymedeas world model:
+        Regression:
           fuels                        = [electricity, heat, liquids, gases, solids]  (size 5)
           transport_modes_pkm          = [car, bus, train, air]  (size 4)
           transport_modes_pkm_commercial = [car, bus, train]     (size 3, sub-range)
@@ -3276,10 +3317,10 @@ class TestCoverageGaps:
         """Piecewise 2D constant: one GCS component covering a sub-range of the
         first dimension + one literal-0 component covering the complement.
 
-        Regression for pymedeas world model:
-          materials_for_o_m_per_capacity_installed_res_elec[RES_ELEC, materials]
-            - [RES_ELEC_DISPATCHABLE, materials] = 0  (literal, 4 elements)
-            - [RES_ELEC_VARIABLE, materials]    = GCS (4 elements from Excel)
+        Regression:
+          x[DIM, other]
+            - [SUB1, other] = 0    (literal, 4 elements)
+            - [SUB2, other] = GCS  (4 elements from Excel)
 
         The piecewise assembly must produce a 2D Julia matrix (shape 4×2 in the
         test), NOT a flat 1D vector of 4+2=6 zeros.
@@ -3379,7 +3420,7 @@ class TestCoverageGaps:
             views_dict=views_dict,
         )
         model = AbstractModel(original_path=tmp_path / "m.mdl", sections=(section,))
-        path = JuliaModelBuilder(model, backend="mtk").build_model()
+        path = JuliaModelBuilder(model).build_model()
         content = path.read_text()
         assert "eqs = [" in content
 
@@ -3405,7 +3446,7 @@ class TestCoverageGaps:
         )
         model = AbstractModel(original_path=tmp_path / "empty_eq.mdl",
                                sections=(section,))
-        path = JuliaModelBuilder(model, backend="mtk").build_model()
+        path = JuliaModelBuilder(model).build_model()
         content = path.read_text()
         assert "eqs = Equation[]" in content
 
@@ -3577,10 +3618,12 @@ class TestJSONDataBackend:
         import json
         model = self._minimal_model_with_lookup(tmp_path)
         JuliaModelBuilder(model, data_format="json").build_model()
+        # a constant written in the model stays in the .jl: the JSON holds
+        # the external data only
         data = json.loads((tmp_path / "my_model_data.json").read_text())
-        assert "birth_rate" in data["constants"]
-        assert data["constants"]["birth_rate"]["values"] == pytest.approx(0.03)
-        assert data["constants"]["birth_rate"]["units"] == "1/year"
+        assert "birth_rate" not in data["constants"]
+        content = (tmp_path / "my_model.jl").read_text()
+        assert "@parameters birth_rate = 0.03" in content
 
     def test_json_file_contains_lookup(self, tmp_path):
         import json
@@ -3602,12 +3645,6 @@ class TestJSONDataBackend:
         assert "JSON3" in content
         assert "_model_data" in content
         assert "my_model_data.json" in content
-
-    def test_jl_file_params_reference_model_data(self, tmp_path):
-        model = self._minimal_model_with_lookup(tmp_path)
-        path = JuliaModelBuilder(model, data_format="json").build_model()
-        content = path.read_text()
-        assert '_model_data["constants"]["birth_rate"]' in content
 
     def test_hardcoded_mode_unchanged(self, tmp_path):
         """data_format='hardcoded' produces identical output to no data_format arg."""
@@ -3748,8 +3785,6 @@ class TestJSONDataBackendCoverage:
         model = AbstractModel(original_path=tmp_path / "m.mdl", sections=(section,))
         path = JuliaModelBuilder(model, data_format="json").build_model()
         content = path.read_text()
-        # In JSON mode, array const uses _model_data reference
-        assert '_model_data["constants"]["arr_const"]' in content
         data = json.loads((tmp_path / "m_data.json").read_text())
         assert "arr_const" in data["constants"]
 
@@ -3814,7 +3849,7 @@ class TestJSONDataBackendCoverage:
             views_dict=views_dict,
         )
         model = AbstractModel(original_path=tmp_path / "split.mdl", sections=(section,))
-        JuliaModelBuilder(model, data_format="json", backend="mtk").build_model()
+        JuliaModelBuilder(model, data_format="json").build_model()
         assert (tmp_path / "split_data.json").exists()
 
     def test_json_mode_nonnumeric_constant_uses_fallback(self, tmp_path):
@@ -3919,12 +3954,10 @@ class TestJSONAccumulateConstant:
         assert "da_const" in data["constants"]
         assert data["constants"]["da_const"]["values"] == pytest.approx(9.9)
 
-    def test_exception_in_accumulate_uses_julia_val_fallback(self, mocker, tmp_path):
-        """If _json_accumulate_constant raises, the julia runtime-read literal is stored."""
+    def test_unreadable_constant_read_when_model_loads(self, mocker, tmp_path):
+        """If the constant cannot be read when translated, the model reads
+        it from the file when it loads, and the JSON does not hold it."""
         import json
-        # _read_get_constants now emits pysd_xlsx_read_constant (no ExtConstant call).
-        # Only _json_accumulate_constant calls ExtConstant; when it raises, the
-        # fallback stores julia_val (the runtime xlsx call string).
         mock_ext = mocker.MagicMock()
         mock_ext.initialize.side_effect = RuntimeError("accumulate fails")
         mocker.patch(
@@ -3944,11 +3977,12 @@ class TestJSONAccumulateConstant:
             elements=[elem] + controls, path=tmp_path / "m.mdl"
         )
         model = AbstractModel(original_path=tmp_path / "m.mdl", sections=(section,))
-        JuliaModelBuilder(model, data_format="json").build_model()
+        with pytest.warns(UserWarning, match="Could not read external constant"):
+            path = JuliaModelBuilder(model, data_format="json").build_model()
         data = json.loads((tmp_path / "m_data.json").read_text())
-        # Fallback stores the julia runtime-read expression
-        assert "fallback_const" in data["constants"]
-        assert "pysd_xlsx_read_constant" in data["constants"]["fallback_const"]["values"]
+        assert "fallback_const" not in data["constants"]
+        assert ('@parameters fallback_const = pysd_xlsx_read_constant('
+                in path.read_text())
 
 
 # ===========================================================================
@@ -4090,9 +4124,15 @@ class TestVariableLimits:
         content = path.read_text()
         assert "#= limits:" in content
 
-    def test_limits_stored_in_json(self, tmp_path):
+    def test_limits_stored_in_json(self, mocker, tmp_path):
         import json
-        comp = AbstractUnchangeableConstant(subscripts=[[], []], ast=0.5)
+        import numpy as np
+        mock_ext = mocker.MagicMock()
+        mock_ext.data = np.float64(0.5)
+        mocker.patch("pysd.py_backend.external.ExtConstant", return_value=mock_ext)
+        comp = AbstractComponent(
+            subscripts=[[], []],
+            ast=GetConstantsStructure(file="d.xlsx", tab="S", cell="A1"))
         elem = AbstractElement(name="Rate", components=[comp], limits=(0.0, 1.0))
         controls = [
             _make_control_element("INITIAL TIME", 0.0),
@@ -4126,7 +4166,7 @@ class TestExceptSubscriptExclusion:
         )
         # comp2: covers just the excepted elements (no EXCEPT)
         comp2 = AbstractComponent(
-            subscripts=[[dim_name], []],
+            subscripts=[list(except_labels), []],
             ast=comp2_ast,
         )
         return AbstractElement(name=name, components=[comp1, comp2])
@@ -4134,7 +4174,7 @@ class TestExceptSubscriptExclusion:
     def test_except_element_generates_per_index_equations(self):
         sr = _make_subscript_range("category", ["A", "B", "C"])
         # comp1: category = 1.0, EXCEPT [B]
-        # comp2: all category = 2.0 (no EXCEPT)
+        # comp2: B = 2.0
         elem = self._make_except_element(
             "My Var", "category", ["A", "B", "C"],
             comp1_ast=1.0, comp2_ast=2.0,
@@ -4240,7 +4280,7 @@ class TestExceptSubscriptExclusion:
         references to variables subscripted over that sub-range must use
         the 1-based index WITHIN the sub-range, not the parent dimension index.
 
-        Regression for pymedeas world model:
+        Regression:
           SECTORS_AND_HOUSEHOLDS = [H, A, B]  (parent dim, size 3)
           sectors                = [A, B]     (sub-range, size 2)
           my_var[sectors_and_households];  component: my_var[sectors] = other_var[sectors]
@@ -4359,105 +4399,126 @@ class TestExceptSubscriptExclusion:
 # Phase 3E — Macro support
 # ===========================================================================
 
-class TestMacroSupport:
+class TestMacroExpansion:
+    """Macros are expanded in place (macro_inliner): each call gets renamed
+    copies of the macro's elements, with the call's arguments for its params."""
 
-    def _two_section_model(self, tmp_path):
-        """AbstractModel with a main section and one macro section.
-
-        The macro element name 'My Macro' normalises to 'my_macro', matching
-        the section name, so it is correctly identified as the return value.
-        """
-        # Main section: simple stock
-        pop = _make_stock_element("Population", 1.0, 100.0)
-        controls = [
+    @staticmethod
+    def _controls():
+        return [
             _make_control_element("INITIAL TIME", 0.0),
             _make_control_element("FINAL TIME", 10.0),
             _make_control_element("TIME STEP", 1.0),
             _make_control_element("SAVEPER", 1.0),
         ]
-        main_section = _make_section(
-            elements=[pop] + controls,
-            path=tmp_path / "my_model.mdl",
-        )
 
-        # Macro section: element name matches macro name so it's the return value
-        macro_aux = _make_element("My Macro", 42.0)
-        macro_section = AbstractSection(
-            name="my_macro",
-            path=tmp_path / "my_model.mdl",
-            type="macro",
-            params=["Input"],
-            returns=["My Macro"],
-            subscripts=(),
-            elements=(macro_aux,),
-            constraints=(),
-            test_inputs=(),
-            split=False,
-            views_dict=None,
-        )
+    @staticmethod
+    def _macro(name, params, elements):
+        return AbstractSection(
+            name=name, path=Path("m.mdl"), type="macro", params=params,
+            returns=[], subscripts=(), elements=tuple(elements), constraints=(),
+            test_inputs=(), split=False, views_dict=None)
 
-        return AbstractModel(
-            original_path=tmp_path / "my_model.mdl",
-            sections=(main_section, macro_section),
-        )
+    @staticmethod
+    def _call(macro, *args):
+        return CallStructure(function=ReferenceStructure(macro), arguments=args)
 
-    def test_build_model_creates_main_jl(self, tmp_path):
-        model = self._two_section_model(tmp_path)
-        path = JuliaModelBuilder(model).build_model()
-        assert path.exists()
-        assert path.suffix == ".jl"
+    def _model(self, tmp_path, main_elements, macros):
+        main = _make_section(elements=list(main_elements) + self._controls(),
+                             path=tmp_path / "my_model.mdl")
+        return AbstractModel(original_path=tmp_path / "my_model.mdl",
+                             sections=(main, *macros))
 
-    def test_macro_section_creates_companion_file(self, tmp_path):
-        model = self._two_section_model(tmp_path)
-        JuliaModelBuilder(model).build_model()
-        macro_file = tmp_path / "my_model_my_macro.jl"
-        assert macro_file.exists()
+    def _double_macro(self):
+        """MY MACRO(input) = input * 2"""
+        body = ArithmeticStructure(operators=["*"],
+                                   arguments=(ReferenceStructure("input"), 2))
+        return self._macro("my_macro", ["input"], [_make_element("MY MACRO", body)])
 
-    def test_macro_file_contains_julia_function(self, tmp_path):
-        """ODE backend companion file defines a Julia function, not MTK equations."""
-        model = self._two_section_model(tmp_path)
-        JuliaModelBuilder(model).build_model()
-        macro_file = tmp_path / "my_model_my_macro.jl"
-        content = macro_file.read_text()
-        assert "function my_macro(" in content
+    def _stock_macro(self):
+        """STOCK MACRO(input, init) = INTEG(input, init)"""
+        integ = IntegStructure(flow=ReferenceStructure("input"),
+                               initial=ReferenceStructure("init"))
+        return self._macro("stock_macro", ["input", "init"],
+                           [_make_element("STOCK MACRO", integ)])
 
-    def test_macro_function_takes_params_as_args(self, tmp_path):
-        """Companion function signature includes macro params."""
-        model = self._two_section_model(tmp_path)
-        JuliaModelBuilder(model).build_model()
-        macro_file = tmp_path / "my_model_my_macro.jl"
-        content = macro_file.read_text()
-        assert "function my_macro(input)" in content
+    def test_inline_macros_substitutes_arguments(self, tmp_path):
+        model = self._model(tmp_path, [
+            _make_element("Rate", 3.0),
+            _make_element("Out", self._call("my_macro", ReferenceStructure("rate"))),
+        ], [self._double_macro()])
+        new = inline_macros(model)
+        assert len(new.sections) == 1
+        elements = {e.name: e.components[0].ast for e in new.sections[0].elements}
+        assert elements["Out"] == ReferenceStructure("out_my_macro_my_macro")
+        assert elements["out_my_macro_my_macro"] == ArithmeticStructure(
+            operators=["*"], arguments=(ReferenceStructure("rate"), 2))
 
-    def test_macro_file_contains_macro_name_comment(self, tmp_path):
-        model = self._two_section_model(tmp_path)
-        JuliaModelBuilder(model).build_model()
-        macro_file = tmp_path / "my_model_my_macro.jl"
-        content = macro_file.read_text()
-        assert "Macro my_macro" in content
+    def test_subscripted_parameter_takes_the_subscripts(self, tmp_path):
+        """A parameter used as input[dim] in the macro, called with a plain
+        name: the name with the macro's subscripts."""
+        body = ArithmeticStructure(operators=["*"], arguments=(
+            ReferenceStructure("input", SubscriptsReferenceStructure(("dim",))), 2))
+        macro = self._macro("sub_macro", ["input"], [_make_element("SUB MACRO", body)])
+        model = self._model(tmp_path, [
+            _make_element("Out", self._call("sub_macro", ReferenceStructure("rate")))],
+            [macro])
+        new = inline_macros(model)
+        elements = {e.name: e.components[0].ast for e in new.sections[0].elements}
+        assert elements["out_sub_macro_sub_macro"].arguments[0] == ReferenceStructure(
+            "rate", SubscriptsReferenceStructure(("dim",)))
 
-    def test_main_file_unaffected_by_macro(self, tmp_path):
-        """Main model still contains rhs! function even with a macro section."""
-        model = self._two_section_model(tmp_path)
-        path = JuliaModelBuilder(model).build_model()
-        content = path.read_text()
-        assert "function rhs!" in content
-        assert "population" in content
+    def test_model_without_macros_is_unchanged(self, tmp_path):
+        model = self._model(tmp_path, [_make_element("Rate", 3.0)], [])
+        assert inline_macros(model) is model
 
-    def test_main_file_includes_macro_companion(self, tmp_path):
-        """Main model has an include() statement for the macro companion file."""
-        model = self._two_section_model(tmp_path)
+    def test_no_companion_file_and_no_function(self, tmp_path):
+        model = self._model(tmp_path, [
+            _make_element("Rate", 3.0),
+            _make_element("Out", self._call("my_macro", ReferenceStructure("rate"))),
+        ], [self._double_macro()])
         path = JuliaModelBuilder(model).build_model()
         content = path.read_text()
-        assert 'include(' in content
-        assert 'my_macro' in content
+        assert not (tmp_path / "my_model_my_macro.jl").exists()
+        assert "function my_macro" not in content and "include(" not in content
+        assert "out_my_macro_my_macro ~ rate * 2" in content.replace("(", "").replace(")", "")
 
-    def test_macro_params_no_namespace_warning(self, tmp_path):
-        """Macro params are in namespace; no 'not found' warning during translation."""
-        import warnings
-        from pathlib import Path
+    def test_stock_in_macro_becomes_a_model_stock(self, tmp_path):
+        model = self._model(tmp_path, [
+            _make_element("Inflow", 5.0),
+            _make_element("Level", self._call("stock_macro", ReferenceStructure("inflow"), 1.1)),
+        ], [self._stock_macro()])
+        content = JuliaModelBuilder(model).build_model().read_text()
+        stock = "level_stock_macro_stock_macro"
+        assert "return 0.0" not in content
+        assert f"{stock} => 1.1" in content
+        assert f"D({stock}) ~ inflow" in content
+
+    def test_macro_calling_macro(self, tmp_path):
+        outer = self._macro("outer_macro", ["x"], [
+            _make_element("OUTER MACRO", self._call("my_macro", ReferenceStructure("x")))])
+        model = self._model(tmp_path, [
+            _make_element("Out", self._call("outer_macro", 4.0)),
+        ], [self._double_macro(), outer])
+        names = [e.name for e in inline_macros(model).sections[0].elements]
+        assert "out_outer_macro_outer_macro" in names
+        assert "out_outer_macro_outer_macro_my_macro_my_macro" in names
+
+    def test_two_calls_in_one_equation_get_distinct_copies(self, tmp_path):
+        both = ArithmeticStructure(operators=["+"], arguments=(
+            self._call("my_macro", 1.0), self._call("my_macro", 2.0)))
+        model = self._model(tmp_path, [_make_element("Out", both)],
+                            [self._double_macro()])
+        elements = {e.name: e.components[0].ast for e in inline_macros(model).sections[0].elements}
+        assert elements["Out"] == ArithmeticStructure(operators=["+"], arguments=(
+            ReferenceStructure("out_my_macro_my_macro"),
+            ReferenceStructure("out_my_macro_2_my_macro")))
+
+    def test_macro_model_translates_without_warnings(self, tmp_path):
+        """No 'not found in namespace' or 'Unknown Vensim function' warnings."""
         import shutil
-        mdl_src = Path("tests/test-models/tests/macro_expression/test_macro_expression.mdl")
+        import warnings
+        mdl_src = _REPO.joinpath("tests/test-models/tests/macro_expression/test_macro_expression.mdl")
         if not mdl_src.exists():
             pytest.skip("macro_expression model not found")
         dst = tmp_path / "test_macro_expression.mdl"
@@ -4465,208 +4526,10 @@ class TestMacroSupport:
         with warnings.catch_warnings(record=True) as w:
             warnings.simplefilter("always")
             import pysd
-            pysd.translate_to_julia(str(dst))
-        ns_warnings = [x for x in w if "not found in namespace" in str(x.message)]
-        assert not ns_warnings, f"Unexpected namespace warnings: {ns_warnings}"
-
-    def test_macro_call_no_unknown_function_warning(self, tmp_path):
-        """Calling a macro from the main section does not emit 'Unknown Vensim function'."""
-        import warnings
-        from pathlib import Path
-        import shutil
-        mdl_src = Path("tests/test-models/tests/macro_expression/test_macro_expression.mdl")
-        if not mdl_src.exists():
-            pytest.skip("macro_expression model not found")
-        dst = tmp_path / "test_macro_expression.mdl"
-        shutil.copy(mdl_src, dst)
-        with warnings.catch_warnings(record=True) as w:
-            warnings.simplefilter("always")
-            import pysd
-            pysd.translate_to_julia(str(dst))
-        unk_warnings = [x for x in w if "Unknown Vensim function" in str(x.message)]
-        assert not unk_warnings, f"Unexpected unknown-function warnings: {unk_warnings}"
-
-    def test_mtk_macro_companion_uses_equations_array(self, tmp_path):
-        """MTK backend macro companion file emits an Equation[] array, not a function."""
-        model = self._two_section_model(tmp_path)
-        JuliaModelBuilder(model, backend="mtk").build_model()
-        macro_file = tmp_path / "my_model_my_macro.jl"
-        assert macro_file.exists()
-        content = macro_file.read_text()
-        assert "my_macro_eqs = Equation[" in content
-        assert "ModelingToolkit" in content
-        assert "function my_macro(" not in content
-
-
-class TestMacroSupportCoverage:
-    """Cover remaining macro-section code paths."""
-
-    def test_macro_with_inline_lookup_and_json(self, tmp_path):
-        """Macro with inline lookup (json mode): companion file has DataInterpolations."""
-        lut_ast = InlineLookupsStructure(
-            argument=1.0,
-            lookups=LookupsStructure(
-                x=(0.0, 1.0), y=(0.0, 2.0),
-                x_limits=(0.0, 1.0), y_limits=(0.0, 2.0),
-                type="interpolate",
-            ),
-        )
-        comp = AbstractComponent(subscripts=[[], []], ast=lut_ast)
-        lut_elem = AbstractElement(name="Macro LUT", components=[comp])
-        main_section = _make_section(
-            elements=[
-                _make_stock_element("S", 1.0, 1.0),
-                _make_control_element("INITIAL TIME", 0.0),
-                _make_control_element("FINAL TIME", 10.0),
-                _make_control_element("TIME STEP", 1.0),
-                _make_control_element("SAVEPER", 1.0),
-            ],
-            path=tmp_path / "m.mdl",
-        )
-        macro_section = AbstractSection(
-            name="lookup_macro", path=tmp_path / "m.mdl",
-            type="macro", params=[], returns=["Macro LUT"],
-            subscripts=(), elements=(lut_elem,),
-            constraints=(), test_inputs=(),
-            split=False, views_dict=None,
-        )
-        model = AbstractModel(
-            original_path=tmp_path / "m.mdl",
-            sections=(main_section, macro_section),
-        )
-        JuliaModelBuilder(model, data_format="json").build_model()
-        macro_path = tmp_path / "m_lookup_macro.jl"
-        assert macro_path.exists()
-        content = macro_path.read_text()
-        assert "DataInterpolations" in content
-        assert "function lookup_macro(" in content
-        assert (tmp_path / "m_lookup_macro_data.json").exists()
-
-    def test_macro_with_const_only_emits_bare_return(self, tmp_path):
-        """ODE macro where all elements are constants → empty body_lines → line 396."""
-        const_elem = _make_element("My Const", 7.0, comp_class=AbstractUnchangeableConstant)
-        main_section = _make_section(
-            elements=[
-                _make_stock_element("S", 1.0, 1.0),
-                _make_control_element("INITIAL TIME", 0.0),
-                _make_control_element("FINAL TIME", 10.0),
-                _make_control_element("TIME STEP", 1.0),
-                _make_control_element("SAVEPER", 1.0),
-            ],
-            path=tmp_path / "m.mdl",
-        )
-        macro_section = AbstractSection(
-            name="const_macro", path=tmp_path / "m.mdl",
-            type="macro", params=[], returns=["My Const"],
-            subscripts=(), elements=(const_elem,),
-            constraints=(), test_inputs=(), split=False, views_dict=None,
-        )
-        model = AbstractModel(
-            original_path=tmp_path / "m.mdl",
-            sections=(main_section, macro_section),
-        )
-        JuliaModelBuilder(model).build_model()
-        content = (tmp_path / "m_const_macro.jl").read_text()
-        assert "function const_macro(" in content
-        assert "return " in content
-
-    def test_macro_with_stock_emits_placeholder_return(self, tmp_path):
-        """ODE macro containing a stock emits a 'return 0.0' placeholder (lines 368-373)."""
-        import warnings
-        stock_elem = _make_stock_element("My Level", 1.0, 0.0)
-        main_section = _make_section(
-            elements=[
-                _make_stock_element("S", 1.0, 1.0),
-                _make_control_element("INITIAL TIME", 0.0),
-                _make_control_element("FINAL TIME", 10.0),
-                _make_control_element("TIME STEP", 1.0),
-                _make_control_element("SAVEPER", 1.0),
-            ],
-            path=tmp_path / "m.mdl",
-        )
-        macro_section = AbstractSection(
-            name="stateful_macro", path=tmp_path / "m.mdl",
-            type="macro", params=[], returns=["My Level"],
-            subscripts=(), elements=(stock_elem,),
-            constraints=(), test_inputs=(), split=False, views_dict=None,
-        )
-        model = AbstractModel(
-            original_path=tmp_path / "m.mdl",
-            sections=(main_section, macro_section),
-        )
-        with warnings.catch_warnings(record=True):
-            warnings.simplefilter("always")
-            JuliaModelBuilder(model).build_model()
-        content = (tmp_path / "m_stateful_macro.jl").read_text()
-        assert "return 0.0" in content
-        assert "function stateful_macro(" in content
-
-    def test_mtk_macro_with_lookup_includes_datainterpolations(self, tmp_path):
-        """MTK macro with inline lookup includes DataInterpolations (line 427)."""
-        lut_ast = InlineLookupsStructure(
-            argument=1.0,
-            lookups=LookupsStructure(
-                x=(0.0, 1.0), y=(0.0, 2.0),
-                x_limits=(0.0, 1.0), y_limits=(0.0, 2.0),
-                type="interpolate",
-            ),
-        )
-        lut_elem = AbstractElement(
-            name="Lut Var",
-            components=[AbstractComponent(subscripts=[[], []], ast=lut_ast)],
-        )
-        main_section = _make_section(
-            elements=[
-                _make_stock_element("S", 1.0, 1.0),
-                _make_control_element("INITIAL TIME", 0.0),
-                _make_control_element("FINAL TIME", 10.0),
-                _make_control_element("TIME STEP", 1.0),
-                _make_control_element("SAVEPER", 1.0),
-            ],
-            path=tmp_path / "m.mdl",
-        )
-        macro_section = AbstractSection(
-            name="lut_macro", path=tmp_path / "m.mdl",
-            type="macro", params=[], returns=["Lut Var"],
-            subscripts=(), elements=(lut_elem,),
-            constraints=(), test_inputs=(), split=False, views_dict=None,
-        )
-        model = AbstractModel(
-            original_path=tmp_path / "m.mdl",
-            sections=(main_section, macro_section),
-        )
-        JuliaModelBuilder(model, backend="mtk").build_model()
-        content = (tmp_path / "m_lut_macro.jl").read_text()
-        assert "DataInterpolations" in content
-        assert "ModelingToolkit" in content
-
-    def test_mtk_macro_with_json_includes_json3(self, tmp_path):
-        """MTK macro with json data_format includes JSON3 (line 429)."""
-        aux_elem = _make_element("Macro Var", 42.0)
-        main_section = _make_section(
-            elements=[
-                _make_stock_element("S", 1.0, 1.0),
-                _make_control_element("INITIAL TIME", 0.0),
-                _make_control_element("FINAL TIME", 10.0),
-                _make_control_element("TIME STEP", 1.0),
-                _make_control_element("SAVEPER", 1.0),
-            ],
-            path=tmp_path / "m.mdl",
-        )
-        macro_section = AbstractSection(
-            name="json_macro", path=tmp_path / "m.mdl",
-            type="macro", params=[], returns=["Macro Var"],
-            subscripts=(), elements=(aux_elem,),
-            constraints=(), test_inputs=(), split=False, views_dict=None,
-        )
-        model = AbstractModel(
-            original_path=tmp_path / "m.mdl",
-            sections=(main_section, macro_section),
-        )
-        JuliaModelBuilder(model, backend="mtk", data_format="json").build_model()
-        content = (tmp_path / "m_json_macro.jl").read_text()
-        assert "JSON3" in content
-        assert "ModelingToolkit" in content
+            pysd.translate_to_julia(str(dst), backend="mtk")
+        messages = [str(x.message) for x in w]
+        assert not [m for m in messages
+                    if "not found in namespace" in m or "Unknown Vensim function" in m]
 
 
 class TestGetConstantsPiecewise1D:
@@ -4719,10 +4582,7 @@ class TestGetConstantsPiecewise1D:
             gcs_comps=[gcs_comp],
             lit_comps=[lit_comp2, lit_comp3],
         )
-        assert result is not None
-        assert "2.5" in result
-        assert "0.0" in result or "0" in result
-        assert "5.0" in result or "5" in result
+        assert list(result) == [2.5, 0.0, 5.0]
 
     def test_piecewise_1d_scalar_gcs_single_element(self, mocker, tmp_path):
         """1-D piecewise: GCS returns scalar (arr.ndim == 0), single result."""
@@ -4744,8 +4604,7 @@ class TestGetConstantsPiecewise1D:
             gcs_comps=[gcs_comp],
             lit_comps=[],
         )
-        assert result is not None
-        assert "3.14" in result or "3.1" in result
+        assert list(result) == [3.14, 0.0, 0.0]
 
     def test_piecewise_1d_range_name_literal(self, tmp_path):
         """1-D piecewise: literal comp uses a RANGE NAME subscript (covers 3537-3538)."""
@@ -4768,8 +4627,7 @@ class TestGetConstantsPiecewise1D:
             gcs_comps=[],
             lit_comps=[lit_comp],
         )
-        assert result is not None
-        assert "3.0" in result or "3" in result
+        assert list(result) == [3.0, 3.0]
 
     def test_piecewise_1d_no_parent_range(self, tmp_path):
         """1-D piecewise: elements not in any range → parent_range=None (covers 3570)."""
@@ -4823,9 +4681,7 @@ class TestGetConstantsPiecewise1D:
             gcs_comps=[gcs_comp],
             lit_comps=[],
         )
-        assert result is not None
-        assert "5" in result
-        assert "[" not in result  # single value, no brackets
+        assert result == 5.0  # single value, not an array
 
 
 class TestExceptConstantComponent:
@@ -4840,7 +4696,7 @@ class TestExceptConstantComponent:
             subscripts=[["dim"], [["Y"]]], ast=1.0
         )
         comp2 = AbstractUnchangeableConstant(
-            subscripts=[["dim"], []], ast=5.0
+            subscripts=[["Y"], []], ast=5.0
         )
         elem = AbstractElement(name="Const Except", components=[comp1, comp2])
         sb = _section_builder_from_elements([elem], subscripts=[sr])
@@ -4864,7 +4720,6 @@ class TestMdlFileTranslation:
     requiring a Julia runtime.
     """
 
-    MORE_TESTS = Path("tests/more-tests")
 
     def _translate(self, mdl_path, tmp_path):
         import shutil
@@ -4874,20 +4729,20 @@ class TestMdlFileTranslation:
         import warnings
         with warnings.catch_warnings():
             warnings.simplefilter("always")
-            jl_path = translate_to_julia(dst)
+            jl_path = translate_to_julia(dst, backend="mtk")
         return jl_path
 
-    def test_julia_data_structure_creates_jl_file(self, tmp_path):
-        mdl = self.MORE_TESTS / "julia_data_structure" / "test_julia_data_structure.mdl"
+    def test_julia_data_structure_creates_jl_file(self, tmp_path, julia_model):
+        mdl = julia_model("data_equation")
         if not mdl.exists():
             pytest.skip("julia_data_structure test model not found")
         jl_path = self._translate(mdl, tmp_path)
         assert jl_path.exists()
         assert jl_path.suffix == ".jl"
 
-    def test_julia_data_structure_emits_data_override_warning(self, tmp_path):
+    def test_julia_data_structure_emits_data_override_warning(self, tmp_path, julia_model):
         """AbstractData with a non-GET DATA equation (data-override) still warns."""
-        mdl = self.MORE_TESTS / "julia_data_structure" / "test_julia_data_structure.mdl"
+        mdl = julia_model("data_equation")
         if not mdl.exists():
             pytest.skip("julia_data_structure test model not found")
         import shutil, warnings
@@ -4896,7 +4751,7 @@ class TestMdlFileTranslation:
         from pysd import translate_to_julia
         with warnings.catch_warnings(record=True) as captured:
             warnings.simplefilter("always")
-            translate_to_julia(dst)
+            translate_to_julia(dst, backend="mtk")
         msgs = [str(w.message) for w in captured]
         assert any("data-override" in m.lower() for m in msgs), \
             f"Expected data-override warning, got: {msgs}"
@@ -4904,7 +4759,7 @@ class TestMdlFileTranslation:
     def test_data_from_other_model_emits_tab_infrastructure(self, tmp_path):
         """data_from_other_model (DataStructure + AbstractData) emits tab-data helpers."""
         import shutil, warnings
-        mdl = Path("tests/test-models/tests/data_from_other_model/test_data_from_other_model.mdl")
+        mdl = _REPO.joinpath("tests/test-models/tests/data_from_other_model/test_data_from_other_model.mdl")
         if not mdl.exists():
             pytest.skip("data_from_other_model test model not found")
         dst = tmp_path / mdl.name
@@ -4912,7 +4767,7 @@ class TestMdlFileTranslation:
         from pysd import translate_to_julia
         with warnings.catch_warnings(record=True):
             warnings.simplefilter("ignore")
-            jl_path = translate_to_julia(dst)
+            jl_path = translate_to_julia(dst, backend="mtk")
         content = jl_path.read_text()
         assert "_load_tab_data!" in content, "Must emit _load_tab_data! loader function"
         assert "_tab_data" in content, "Must emit _tab_data Dict"
@@ -4922,7 +4777,7 @@ class TestMdlFileTranslation:
     def test_data_from_other_model_no_unsupported_warning(self, tmp_path):
         """DataStructure variables should not produce 'not supported' warnings."""
         import shutil, warnings
-        mdl = Path("tests/test-models/tests/data_from_other_model/test_data_from_other_model.mdl")
+        mdl = _REPO.joinpath("tests/test-models/tests/data_from_other_model/test_data_from_other_model.mdl")
         if not mdl.exists():
             pytest.skip("data_from_other_model test model not found")
         dst = tmp_path / mdl.name
@@ -4930,7 +4785,7 @@ class TestMdlFileTranslation:
         from pysd import translate_to_julia
         with warnings.catch_warnings(record=True) as captured:
             warnings.simplefilter("always")
-            translate_to_julia(dst)
+            translate_to_julia(dst, backend="mtk")
         bad = [str(w.message) for w in captured
                if "not supported" in str(w.message).lower()
                and "DataStructure" in str(w.message)]
@@ -4941,7 +4796,7 @@ class TestMdlFileTranslation:
         comparisons.  They must resolve to integer indices, not emit 'not found'.
         """
         import shutil, warnings
-        mdl = Path("tests/test-models/tests/conditional_subscripts/test_conditional_subscripts.mdl")
+        mdl = _REPO.joinpath("tests/test-models/tests/conditional_subscripts/test_conditional_subscripts.mdl")
         if not mdl.exists():
             pytest.skip("conditional_subscripts test model not found")
         dst = tmp_path / mdl.name
@@ -4949,7 +4804,7 @@ class TestMdlFileTranslation:
         from pysd import translate_to_julia
         with warnings.catch_warnings(record=True) as captured:
             warnings.simplefilter("always")
-            translate_to_julia(dst)
+            translate_to_julia(dst, backend="mtk")
         ns_warns = [str(w.message) for w in captured
                     if "not found in namespace" in str(w.message)]
         assert not ns_warns, f"Element labels must not warn 'not found': {ns_warns}"
@@ -4959,7 +4814,7 @@ class TestMdlFileTranslation:
         index (2 for 'B', 3 for 'C'), not an undefined variable 'b' or 'c'.
         """
         import shutil, warnings
-        mdl = Path("tests/test-models/tests/conditional_subscripts/test_conditional_subscripts.mdl")
+        mdl = _REPO.joinpath("tests/test-models/tests/conditional_subscripts/test_conditional_subscripts.mdl")
         if not mdl.exists():
             pytest.skip("conditional_subscripts test model not found")
         dst = tmp_path / mdl.name
@@ -4967,7 +4822,7 @@ class TestMdlFileTranslation:
         from pysd import translate_to_julia
         with warnings.catch_warnings():
             warnings.simplefilter("always")
-            jl_path = translate_to_julia(dst)
+            jl_path = translate_to_julia(dst, backend="mtk")
         content = jl_path.read_text()
         # Should contain integer comparisons, not bare 'b' or 'c' identifiers
         assert "== 2" in content or "== 2)" in content, "Expected index 2 for element B"
@@ -4979,7 +4834,7 @@ class TestMdlFileTranslation:
         module object to visitor.visit() instead of an AST node.
         """
         import shutil, warnings
-        mdl = Path("tests/test-models/tests/forecast/test_forecast.mdl")
+        mdl = _REPO.joinpath("tests/test-models/tests/forecast/test_forecast.mdl")
         if not mdl.exists():
             pytest.skip("forecast test model not found")
         dst = tmp_path / mdl.name
@@ -4987,7 +4842,7 @@ class TestMdlFileTranslation:
         from pysd import translate_to_julia
         with warnings.catch_warnings(record=True) as captured:
             warnings.simplefilter("always")
-            translate_to_julia(dst)
+            translate_to_julia(dst, backend="mtk")
         module_warns = [str(w.message) for w in captured
                         if "module" in str(w.message).lower()
                         and "unsupported" in str(w.message).lower()]
@@ -5003,7 +4858,7 @@ class TestMdlFileTranslation:
         element has been processed.
         """
         import shutil, warnings
-        mdl = Path("tests/test-models/tests/forecast/test_forecast.mdl")
+        mdl = _REPO.joinpath("tests/test-models/tests/forecast/test_forecast.mdl")
         if not mdl.exists():
             pytest.skip("forecast test model not found")
         dst = tmp_path / mdl.name
@@ -5011,13 +4866,13 @@ class TestMdlFileTranslation:
         from pysd import translate_to_julia
         with warnings.catch_warnings(record=True) as captured:
             warnings.simplefilter("always")
-            translate_to_julia(dst)
+            translate_to_julia(dst, backend="mtk")
         fallback_warns = [str(w.message) for w in captured
                           if "falling back to first-order ODE approximation" in str(w.message)]
         assert not fallback_warns, f"DELAY FIXED with constant delay time should not fall back: {fallback_warns}"
 
-    def test_julia_delay_fixed_no_warning(self, tmp_path):
-        mdl = self.MORE_TESTS / "julia_delay_fixed" / "test_julia_delay_fixed.mdl"
+    def test_julia_delay_fixed_no_warning(self, tmp_path, julia_model):
+        mdl = julia_model("delay_fixed_constant")
         if not mdl.exists():
             pytest.skip("julia_delay_fixed test model not found")
         import shutil, warnings
@@ -5026,48 +4881,50 @@ class TestMdlFileTranslation:
         from pysd import translate_to_julia
         with warnings.catch_warnings(record=True) as captured:
             warnings.simplefilter("always")
-            translate_to_julia(dst)
+            translate_to_julia(dst, backend="mtk")
         user_warns = [w for w in captured if issubclass(w.category, UserWarning)]
         assert not user_warns, f"Expected no UserWarning, got: {user_warns}"
 
-    def test_julia_delay_fixed_emits_ode(self, tmp_path):
-        mdl = self.MORE_TESTS / "julia_delay_fixed" / "test_julia_delay_fixed.mdl"
+    def test_julia_delay_fixed_emits_ode(self, tmp_path, julia_model):
+        mdl = julia_model("delay_fixed_constant")
         if not mdl.exists():
             pytest.skip("julia_delay_fixed test model not found")
         jl_path = self._translate(mdl, tmp_path)
         content = jl_path.read_text()
         assert "_df_" in content
 
-    def test_julia_trend_emits_smooth_stock(self, tmp_path):
-        mdl = self.MORE_TESTS / "julia_trend" / "test_julia_trend.mdl"
+    def test_julia_trend_emits_smooth_stock(self, tmp_path, julia_model):
+        mdl = julia_model("trend")
         if not mdl.exists():
             pytest.skip("julia_trend test model not found")
         jl_path = self._translate(mdl, tmp_path)
         content = jl_path.read_text()
         assert "_sm_" in content
 
-    def test_julia_forecast_emits_smooth_stock(self, tmp_path):
-        mdl = self.MORE_TESTS / "julia_forecast" / "test_julia_forecast.mdl"
+    def test_julia_forecast_emits_smooth_stock(self, tmp_path, julia_model):
+        mdl = julia_model("forecast")
         if not mdl.exists():
             pytest.skip("julia_forecast test model not found")
         jl_path = self._translate(mdl, tmp_path)
         content = jl_path.read_text()
         assert "_sm_" in content
 
-    def test_julia_sample_if_true_emits_stock(self, tmp_path):
-        mdl = self.MORE_TESTS / "julia_sample_if_true" / "test_julia_sample_if_true.mdl"
+    def test_julia_sample_if_true_emits_stock(self, tmp_path, julia_model):
+        mdl = julia_model("sample_if_true")
         if not mdl.exists():
             pytest.skip("julia_sample_if_true test model not found")
         jl_path = self._translate(mdl, tmp_path)
         content = jl_path.read_text()
-        assert "_sit_" in content
+        # ODE: recorded at the ticks (no stock of its own)
+        assert "pysd_sampled(PySDRecord(_ticks, " in content
+        assert "_sit_" not in content
 
     def test_except_2d_integ_no_unsupported_warning(self, tmp_path):
         """2-D EXCEPT + INTEG (stock variable with 2D subscript and EXCEPT clause)
         must emit ODE equations, not an 'Unsupported AST node type IntegStructure' warning.
         """
         import shutil, warnings
-        mdl = Path("tests/test-models/tests/except/test_except.mdl")
+        mdl = _REPO.joinpath("tests/test-models/tests/except/test_except.mdl")
         if not mdl.exists():
             pytest.skip("except test model not found")
         dst = tmp_path / mdl.name
@@ -5075,18 +4932,19 @@ class TestMdlFileTranslation:
         from pysd import translate_to_julia
         with warnings.catch_warnings(record=True) as captured:
             warnings.simplefilter("always")
-            translate_to_julia(dst)
+            translate_to_julia(dst, backend="mtk")
         integ_warns = [str(w.message) for w in captured
                        if "IntegStructure" in str(w.message)
                        and "unsupported" in str(w.message).lower()]
         assert not integ_warns, f"IntegStructure must not warn as unsupported: {integ_warns}"
 
-    def test_except_2d_integ_emits_ode_equations(self, tmp_path):
-        """The generated Julia for a 2D stock with EXCEPT must contain D(inventory[...]) ODE
-        equations, not placeholder 0.0 assignments.
+    def test_except_2d_integ_emits_equations(self, tmp_path):
+        """The generated Julia for a 2D stock with EXCEPT writes the rates of
+        change of every cell (as loops over blocks of cells), not placeholder
+        0.0 assignments.
         """
         import shutil, warnings
-        mdl = Path("tests/test-models/tests/except/test_except.mdl")
+        mdl = _REPO.joinpath("tests/test-models/tests/except/test_except.mdl")
         if not mdl.exists():
             pytest.skip("except test model not found")
         dst = tmp_path / mdl.name
@@ -5094,9 +4952,10 @@ class TestMdlFileTranslation:
         from pysd import translate_to_julia
         with warnings.catch_warnings():
             warnings.simplefilter("always")
-            jl_path = translate_to_julia(dst)
+            jl_path = translate_to_julia(dst, backend="mtk")
         content = jl_path.read_text()
-        assert "D(inventory[" in content, "Expected ODE equations for inventory stock"
+        assert ("[D(inventory[_i0, _i1]) ~ ((receipts[3, 5] - sales[3, 5]) - special_giveaways) "
+                "for _i0 in [3], _i1 in [5]]...") in content
 
     def test_subscripted_inline_lookup_no_unsupported_warning(self, tmp_path):
         """Inline lookup tables with per-element subscript assignments (e.g.
@@ -5104,7 +4963,7 @@ class TestMdlFileTranslation:
         'Unsupported AST node type LookupsStructure' warnings.
         """
         import shutil, warnings
-        mdl = Path("tests/test-models/tests/subscripted_lookups/test_subscripted_lookups.mdl")
+        mdl = _REPO.joinpath("tests/test-models/tests/subscripted_lookups/test_subscripted_lookups.mdl")
         if not mdl.exists():
             pytest.skip("subscripted_lookups test model not found")
         dst = tmp_path / mdl.name
@@ -5112,7 +4971,7 @@ class TestMdlFileTranslation:
         from pysd import translate_to_julia
         with warnings.catch_warnings(record=True) as captured:
             warnings.simplefilter("always")
-            translate_to_julia(dst)
+            translate_to_julia(dst, backend="mtk")
         lk_warns = [str(w.message) for w in captured
                     if "LookupsStructure" in str(w.message)
                     and "unsupported" in str(w.message).lower()]
@@ -5123,7 +4982,7 @@ class TestMdlFileTranslation:
         must contain proper lookup functions with per-element interpolants.
         """
         import shutil, warnings
-        mdl = Path("tests/test-models/tests/subscripted_lookups/test_subscripted_lookups.mdl")
+        mdl = _REPO.joinpath("tests/test-models/tests/subscripted_lookups/test_subscripted_lookups.mdl")
         if not mdl.exists():
             pytest.skip("subscripted_lookups test model not found")
         dst = tmp_path / mdl.name
@@ -5131,7 +4990,7 @@ class TestMdlFileTranslation:
         from pysd import translate_to_julia
         with warnings.catch_warnings():
             warnings.simplefilter("always")
-            jl_path = translate_to_julia(dst)
+            jl_path = translate_to_julia(dst, backend="mtk")
         content = jl_path.read_text()
         # Must define the 1D subscripted lookup as a callable function
         assert "lookup1dim(" in content, "Expected lookup1dim function in generated code"
@@ -5144,7 +5003,7 @@ class TestMdlFileTranslation:
         and use its identifier as the input to the outer SMOOTH.
         """
         import shutil, warnings
-        mdl = Path("tests/test-models/tests/arguments/test_arguments.mdl")
+        mdl = _REPO.joinpath("tests/test-models/tests/arguments/test_arguments.mdl")
         if not mdl.exists():
             pytest.skip("arguments test model not found")
         dst = tmp_path / mdl.name
@@ -5152,7 +5011,7 @@ class TestMdlFileTranslation:
         from pysd import translate_to_julia
         with warnings.catch_warnings(record=True) as captured:
             warnings.simplefilter("always")
-            translate_to_julia(dst)
+            translate_to_julia(dst, backend="mtk")
         delay_warns = [str(w.message) for w in captured
                        if "DelayStructure" in str(w.message)
                        and "unsupported" in str(w.message).lower()]
@@ -5163,7 +5022,7 @@ class TestMdlFileTranslation:
         equations for both the inner delay pipeline and the outer smooth levels.
         """
         import shutil, warnings
-        mdl = Path("tests/test-models/tests/arguments/test_arguments.mdl")
+        mdl = _REPO.joinpath("tests/test-models/tests/arguments/test_arguments.mdl")
         if not mdl.exists():
             pytest.skip("arguments test model not found")
         dst = tmp_path / mdl.name
@@ -5171,16 +5030,16 @@ class TestMdlFileTranslation:
         from pysd import translate_to_julia
         with warnings.catch_warnings():
             warnings.simplefilter("always")
-            jl_path = translate_to_julia(dst)
+            jl_path = translate_to_julia(dst, backend="mtk")
         content = jl_path.read_text()
         # Should have smooth level variables from the outer SMOOTH
         assert "_lv" in content or "_sm_" in content, "Expected smooth level variables"
         # Should have delay pipeline variables from the inner DELAY3
         assert "_lv" in content, "Expected delay level variables from inner DELAY3"
 
-    def test_json_mode_produces_data_file(self, tmp_path):
+    def test_json_mode_produces_data_file(self, tmp_path, julia_model):
         """translate_to_julia with data_format=json creates a .json companion."""
-        mdl = self.MORE_TESTS / "julia_delay_fixed" / "test_julia_delay_fixed.mdl"
+        mdl = julia_model("delay_fixed_constant")
         if not mdl.exists():
             pytest.skip("julia_delay_fixed test model not found")
         import shutil, warnings
@@ -5189,7 +5048,7 @@ class TestMdlFileTranslation:
         from pysd import translate_to_julia
         with warnings.catch_warnings():
             warnings.simplefilter("always")
-            jl_path = translate_to_julia(dst, data_format="json")
+            jl_path = translate_to_julia(dst, data_format="json", backend="mtk")
         json_path = jl_path.with_name(f"{jl_path.stem}_data.json")
         assert json_path.exists()
 
@@ -5197,7 +5056,7 @@ class TestMdlFileTranslation:
         """GET DIRECT SUBSCRIPT from Excel: subscript sizes are read from file, no reshape warning."""
         import shutil, warnings
         from pathlib import Path
-        mdl_src = Path("tests/test-models/tests/get_subscript_3d_arrays_xls/test_get_subscript_3d_arrays_xls.mdl")
+        mdl_src = _REPO.joinpath("tests/test-models/tests/get_subscript_3d_arrays_xls/test_get_subscript_3d_arrays_xls.mdl")
         if not mdl_src.exists():
             pytest.skip("get_subscript_3d_arrays_xls model not found")
         # Copy entire folder (Excel file must be present)
@@ -5207,7 +5066,7 @@ class TestMdlFileTranslation:
         from pysd import translate_to_julia
         with warnings.catch_warnings(record=True) as w:
             warnings.simplefilter("always")
-            translate_to_julia(str(dst))
+            translate_to_julia(str(dst), backend="mtk")
         reshape_warnings = [x for x in w if "reshape" in str(x.message).lower()]
         assert not reshape_warnings, f"Unexpected reshape warnings: {reshape_warnings}"
 
@@ -5219,7 +5078,7 @@ class TestMdlFileTranslation:
 class TestXmileDelayFixed:
     """XMILE DELAY(x, n) used inline inside an arithmetic expression."""
 
-    TEST_MODELS = Path("tests/test-models/tests")
+    TEST_MODELS = _REPO.joinpath("tests/test-models/tests")
 
     def test_delay_xmile_no_unsupported_warning(self, tmp_path):
         """DELAY(X, n) embedded in arithmetic must not emit 'Unsupported AST' warning."""
@@ -5233,7 +5092,7 @@ class TestXmileDelayFixed:
         from pysd import translate_to_julia
         with warnings.catch_warnings(record=True) as w:
             warnings.simplefilter("always")
-            translate_to_julia(xmile)
+            translate_to_julia(xmile, backend="mtk")
         unsupported = [x for x in w if "Unsupported AST" in str(x.message)]
         assert not unsupported, f"Unexpected unsupported AST warnings: {unsupported}"
 
@@ -5249,12 +5108,13 @@ class TestXmileDelayFixed:
         from pysd import translate_to_julia
         with warnings.catch_warnings(record=True):
             warnings.simplefilter("always")
-            jl_path = translate_to_julia(xmile)
+            jl_path = translate_to_julia(xmile, backend="mtk")
         content = jl_path.read_text()
-        # The embedded delay must be lifted: _edf0 becomes an auxiliary backed
-        # by a pipeline stock (_df_pipe_1__edf0 etc.) in the ODE state vector.
+        # The embedded delay must be lifted: _edf0 becomes an auxiliary whose
+        # input (_df_in__edf0) is recorded at the model's ticks.
         assert "_edf0" in content
-        assert "_df_pipe_1__edf0" in content
+        assert "_df_in__edf0" in content
+        assert "pysd_fixed_delay(PySDRecord(_ticks, " in content
 
 
 class TestEmbeddedDelayDrain2D:
@@ -5286,15 +5146,14 @@ class TestEmbeddedDelayDrain2D:
             subscripts=[sr_a, sr_b],
         )
         sb.build_section()
-        assert any("_edf" in d for d in sb.stock_decls), (
-            f"2D aux with embedded delay must generate pipeline stocks, got: {sb.stock_decls}"
-        )
+        # its input is recorded at the ticks
+        assert any(r.startswith("_df_in__edf") for r in sb._tick_records), sb._tick_records
 
 
 class TestXmileMinMax:
     """XMILE MIN/MAX over an entire subscript dimension."""
 
-    TEST_MODELS = Path("tests/test-models/tests")
+    TEST_MODELS = _REPO.joinpath("tests/test-models/tests")
 
     def test_min_max_1arg_no_unknown_function_warning(self, tmp_path):
         """MIN(arr[dim]) in XMILE must not emit 'Unknown Vensim function' warning."""
@@ -5308,7 +5167,7 @@ class TestXmileMinMax:
         from pysd import translate_to_julia
         with warnings.catch_warnings(record=True) as w:
             warnings.simplefilter("always")
-            translate_to_julia(xmile)
+            translate_to_julia(xmile, backend="mtk")
         unknown = [x for x in w if "Unknown Vensim function" in str(x.message)]
         assert not unknown, f"Unexpected unknown function warnings: {unknown}"
 
@@ -5324,7 +5183,7 @@ class TestXmileMinMax:
         from pysd import translate_to_julia
         with warnings.catch_warnings(record=True):
             warnings.simplefilter("always")
-            jl_path = translate_to_julia(xmile)
+            jl_path = translate_to_julia(xmile, backend="mtk")
         content = jl_path.read_text()
         assert "minimum(" in content
         assert "maximum(" in content
@@ -5346,14 +5205,14 @@ class TestNcDataFiles:
     Models without any DATA variables must emit none of the above.
     """
 
-    TEST_MODELS = Path("tests/test-models/tests/data_from_other_model")
+    TEST_MODELS = _REPO.joinpath("tests/test-models/tests/data_from_other_model")
 
     def _translate(self, tmp_path):
         import shutil
         dst = tmp_path / "data_from_other_model"
         shutil.copytree(self.TEST_MODELS, dst)
         from pysd import translate_to_julia
-        return translate_to_julia(dst / "test_data_from_other_model.mdl")
+        return translate_to_julia(dst / "test_data_from_other_model.mdl", backend="mtk")
 
     def test_run_model_accepts_nc_data_files(self, tmp_path):
         """run_model() must accept nc_data_files=String[] when model has DATA variables."""
@@ -5525,7 +5384,7 @@ class TestInvertMatrix:
     def test_invert_matrix_translation_from_mdl(self, tmp_path):
         """Full pipeline: translate test_invert_matrix.mdl and check output."""
         import shutil
-        mdl = Path("tests/test-models/tests/invert_matrix/test_invert_matrix.mdl")
+        mdl = _REPO.joinpath("tests/test-models/tests/invert_matrix/test_invert_matrix.mdl")
         if not mdl.exists():
             pytest.skip("invert_matrix test model not found")
         shutil.copy(mdl, tmp_path / mdl.name)
@@ -5533,7 +5392,7 @@ class TestInvertMatrix:
         import warnings
         with warnings.catch_warnings():
             warnings.simplefilter("always")
-            jl_path = translate_to_julia(tmp_path / mdl.name)
+            jl_path = translate_to_julia(tmp_path / mdl.name, backend="mtk")
         content = jl_path.read_text()
         # No broken element-wise inv with size argument
         assert "inv(matrix_1[_i0, _i1], 2" not in content, (
@@ -5559,12 +5418,12 @@ class TestInvertMatrix:
 # Backend dispatch — ODE (default) and MTK
 # ===========================================================================
 
-class TestBackendDispatch:
-    """Tests that verify each backend emits the right Julia code."""
+class TestMtkOutput:
+    """What the MTK backend writes: a ModelingToolkit system."""
 
     # ---- helpers -----------------------------------------------------------
 
-    def _minimal_model(self, tmp_path, backend="ode"):
+    def _minimal_model(self, tmp_path):
         birth_rate_comp = AbstractUnchangeableConstant(subscripts=[[], []], ast=0.03)
         birth_rate_elem = AbstractElement(name="Birth Rate", components=[birth_rate_comp])
 
@@ -5592,196 +5451,63 @@ class TestBackendDispatch:
             sections=(section,),
         )
 
-    def _build(self, tmp_path, backend="ode"):
-        model = self._minimal_model(tmp_path, backend)
-        path = JuliaModelBuilder(model, backend=backend).build_model()
+    def _build(self, tmp_path):
+        model = self._minimal_model(tmp_path)
+        path = JuliaModelBuilder(model).build_model()
         return path.read_text()
 
-    # ---- invalid backend ---------------------------------------------------
+    # ---- backends ----------------------------------------------------------
 
-    def test_invalid_backend_raises(self, tmp_path):
-        model = self._minimal_model(tmp_path)
-        with pytest.raises(ValueError, match="backend"):
-            JuliaModelBuilder(model, backend="bad")
-
-    # ---- ODE backend header ------------------------------------------------
-
-    def test_ode_no_modeling_toolkit_in_header(self, tmp_path):
-        content = self._build(tmp_path, "ode")
-        assert "ModelingToolkit" not in content
-
-    def test_ode_uses_ordinary_diffeq(self, tmp_path):
-        content = self._build(tmp_path, "ode")
-        assert "OrdinaryDiffEq" in content
-
-    # ---- ODE backend declarations ------------------------------------------
-
-    def test_ode_parameters_become_const(self, tmp_path):
-        content = self._build(tmp_path, "ode")
-        assert "const birth_rate = 0.03" in content
-
-    def test_ode_no_at_parameters_declaration(self, tmp_path):
-        content = self._build(tmp_path, "ode")
-        assert "@parameters" not in content
-
-    def test_ode_no_at_variables_declaration(self, tmp_path):
-        content = self._build(tmp_path, "ode")
-        assert "@variables" not in content
-
-    # ---- ODE backend equations ---------------------------------------------
-
-    def test_ode_uses_rhs_function(self, tmp_path):
-        content = self._build(tmp_path, "ode")
-        assert "function rhs!(du, u, p, t)" in content
-
-    def test_ode_no_equation_array(self, tmp_path):
-        content = self._build(tmp_path, "ode")
-        assert "Equation[" not in content
-
-    def test_ode_no_ode_system(self, tmp_path):
-        content = self._build(tmp_path, "ode")
-        assert "ODESystem" not in content
-
-    # ---- ODE backend u0 ---------------------------------------------------
-
-    def test_ode_u0_is_float64_array(self, tmp_path):
-        content = self._build(tmp_path, "ode")
-        assert "u0 = Float64[" in content
-
-    def test_ode_u0_has_numeric_initial(self, tmp_path):
-        content = self._build(tmp_path, "ode")
-        assert "1000.0" in content
-        assert "population =>" not in content
-
-    # ---- ODE backend lookups -----------------------------------------------
-
-    def test_ode_lookup_has_no_register_symbolic(self, tmp_path):
-        lut_ast = LookupsStructure(
-            x=(0.0, 1.0), y=(0.0, 1.0),
-            x_limits=(0.0, 1.0), y_limits=(0.0, 1.0),
-            type="interpolate",
-        )
-        lut_comp = AbstractLookup(subscripts=[[], []], ast=lut_ast)
-        lut_elem = AbstractElement(name="Effect LUT", components=[lut_comp])
-        controls = [
-            _make_control_element("INITIAL TIME", 0.0),
-            _make_control_element("FINAL TIME", 10.0),
-            _make_control_element("TIME STEP", 1.0),
-            _make_control_element("SAVEPER", 1.0),
-        ]
-        section = _make_section(
-            elements=[lut_elem] + controls, path=tmp_path / "m.mdl"
-        )
-        model = AbstractModel(original_path=tmp_path / "m.mdl", sections=(section,))
-        content = JuliaModelBuilder(model, backend="ode").build_model().read_text()
-        assert "@register_symbolic" not in content
-
-    # ---- ODE backend save metadata ----------------------------------------
-
-    def test_ode_emits_state_map(self, tmp_path):
-        content = self._build(tmp_path, "ode")
-        assert "_state_map" in content
-
-    def test_ode_state_map_contains_stock_name(self, tmp_path):
-        content = self._build(tmp_path, "ode")
-        assert '"population"' in content
-
-    def test_ode_state_map_contains_u_index(self, tmp_path):
-        content = self._build(tmp_path, "ode")
-        assert '("population", 1,' in content
-
-    def test_ode_emits_dim_labels(self, tmp_path):
-        content = self._build(tmp_path, "ode")
-        assert "_dim_labels" in content
-
-    def test_ode_calls_save_results_with_state_map(self, tmp_path):
-        content = self._build(tmp_path, "ode")
-        assert "save_results(sol, _state_map, _dim_labels," in content
-
-    def test_ode_subscripted_state_map_has_dim_names(self, tmp_path):
-        sr = _make_subscript_range("sectors", ["A", "B", "C"])
-        stock_ast = IntegStructure(
-            flow=ReferenceStructure("Inflow"),
-            initial=0.0,
-        )
-        stock_comp = AbstractComponent(subscripts=[["sectors"], []], ast=stock_ast)
-        stock_elem = AbstractElement(name="Capital", components=[stock_comp])
-        inflow_elem = _make_subscripted_element("Inflow", 1.0, "sectors")
-        controls = [
-            _make_control_element("INITIAL TIME", 0.0),
-            _make_control_element("FINAL TIME", 10.0),
-            _make_control_element("TIME STEP", 1.0),
-            _make_control_element("SAVEPER", 1.0),
-        ]
-        section = _make_section(
-            elements=[stock_elem, inflow_elem] + controls,
-            path=tmp_path / "sub_model.mdl",
-            subscripts=[sr],
-        )
-        model = AbstractModel(original_path=tmp_path / "sub_model.mdl", sections=(section,))
-        content = JuliaModelBuilder(model, backend="ode").build_model().read_text()
-        assert '"capital"' in content
-        assert '"sectors"' in content
-
-    def test_ode_dim_labels_contains_elements(self, tmp_path):
-        sr = _make_subscript_range("sectors", ["Agriculture", "Industry"])
-        elem = _make_subscripted_element("cost", 1.0, "sectors",
-                                         comp_class=AbstractUnchangeableConstant)
-        controls = [
-            _make_control_element("INITIAL TIME", 0.0),
-            _make_control_element("FINAL TIME", 10.0),
-            _make_control_element("TIME STEP", 1.0),
-            _make_control_element("SAVEPER", 1.0),
-        ]
-        section = _make_section(
-            elements=[elem] + controls,
-            path=tmp_path / "m.mdl",
-            subscripts=[sr],
-        )
-        model = AbstractModel(original_path=tmp_path / "m.mdl", sections=(section,))
-        content = JuliaModelBuilder(model, backend="ode").build_model().read_text()
-        assert '"Agriculture"' in content
-        assert '"Industry"' in content
+    @pytest.mark.parametrize("backend,message", [
+        ("bad", "backend must be 'dsl' or 'mtk'"),
+        ("ode", "the 'ode' backend was removed"),
+    ])
+    def test_unknown_backend_raises(self, tmp_path, backend, message):
+        from pysd import translate_to_julia
+        path = tmp_path / "m.mdl"
+        path.write_text("{UTF-8}\nx = 1\n\t~\t~\t|\n")
+        with pytest.raises(ValueError, match=message):
+            translate_to_julia(path, backend=backend)
 
     # ---- MTK backend header ------------------------------------------------
 
     def test_mtk_has_modeling_toolkit_in_header(self, tmp_path):
-        content = self._build(tmp_path, "mtk")
+        content = self._build(tmp_path)
         assert "ModelingToolkit" in content
 
     # ---- MTK backend declarations ------------------------------------------
 
     def test_mtk_keeps_at_variables(self, tmp_path):
-        content = self._build(tmp_path, "mtk")
+        content = self._build(tmp_path)
         assert "@variables population(t)" in content
 
     def test_mtk_keeps_at_parameters(self, tmp_path):
-        content = self._build(tmp_path, "mtk")
+        content = self._build(tmp_path)
         assert "@parameters birth_rate = 0.03" in content
 
     # ---- MTK backend equations ---------------------------------------------
 
     def test_mtk_uses_equation_array(self, tmp_path):
-        content = self._build(tmp_path, "mtk")
+        content = self._build(tmp_path)
         assert "eqs = Equation[" in content
 
     def test_mtk_equation_uses_tilde(self, tmp_path):
-        content = self._build(tmp_path, "mtk")
+        content = self._build(tmp_path)
         assert "D(population) ~" in content
 
     def test_mtk_has_ode_system(self, tmp_path):
-        content = self._build(tmp_path, "mtk")
-        assert "ODESystem" in content
-        assert "structural_simplify" in content
+        content = self._build(tmp_path)
+        assert "System(eqs, t)" in content
+        assert "mtkcompile" in content
 
     # ---- MTK backend u0 ---------------------------------------------------
 
     def test_mtk_u0_uses_pair_syntax(self, tmp_path):
-        content = self._build(tmp_path, "mtk")
+        content = self._build(tmp_path)
         assert "population => 1000.0" in content
 
     def test_mtk_u0_is_plain_vector(self, tmp_path):
-        content = self._build(tmp_path, "mtk")
+        content = self._build(tmp_path)
         assert "u0 = [" in content
         assert "Float64[" not in content.split("u0 = ")[1].split("\n")[0]
 
@@ -5805,17 +5531,17 @@ class TestBackendDispatch:
             elements=[lut_elem] + controls, path=tmp_path / "m.mdl"
         )
         model = AbstractModel(original_path=tmp_path / "m.mdl", sections=(section,))
-        content = JuliaModelBuilder(model, backend="mtk").build_model().read_text()
+        content = JuliaModelBuilder(model).build_model().read_text()
         assert "@register_symbolic" in content
 
     # ---- MTK backend save -------------------------------------------------
 
     def test_mtk_emits_dim_labels(self, tmp_path):
-        content = self._build(tmp_path, "mtk")
+        content = self._build(tmp_path)
         assert "_dim_labels" in content
 
     def test_mtk_calls_save_results_with_sys(self, tmp_path):
-        content = self._build(tmp_path, "mtk")
+        content = self._build(tmp_path)
         assert "save_results(sol, sys, _dim_labels," in content
 
     def test_mtk_dim_labels_has_subscript_elements(self, tmp_path):
@@ -5834,7 +5560,7 @@ class TestBackendDispatch:
             subscripts=[sr],
         )
         model = AbstractModel(original_path=tmp_path / "m.mdl", sections=(section,))
-        content = JuliaModelBuilder(model, backend="mtk").build_model().read_text()
+        content = JuliaModelBuilder(model).build_model().read_text()
         assert '"North"' in content
         assert '"South"' in content
 
@@ -5847,7 +5573,7 @@ class TestCheckCompat:
     """Generated Julia files must call check_compat so the runtime can detect
     a PySD.jl major-version mismatch before execution."""
 
-    def _build(self, tmp_path, backend="ode"):
+    def _build(self, tmp_path):
         elem = _make_stock_element("Level", 1.0, 0.0)
         controls = [
             _make_control_element("INITIAL TIME", 0.0),
@@ -5860,16 +5586,10 @@ class TestCheckCompat:
             path=tmp_path / "m.mdl",
         )
         model = AbstractModel(original_path=tmp_path / "m.mdl", sections=(section,))
-        return JuliaModelBuilder(model, backend=backend).build_model().read_text()
-
-    def test_ode_file_emits_check_compat(self, tmp_path):
-        content = self._build(tmp_path, "ode")
-        assert 'check_compat(v"' in content, (
-            f"ODE generated file must call check_compat, got header:\n{content[:500]}"
-        )
+        return JuliaModelBuilder(model).build_model().read_text()
 
     def test_mtk_file_emits_check_compat(self, tmp_path):
-        content = self._build(tmp_path, "mtk")
+        content = self._build(tmp_path)
         assert 'check_compat(v"' in content, (
             f"MTK generated file must call check_compat, got header:\n{content[:500]}"
         )
@@ -6463,26 +6183,45 @@ class TestSubscriptedExpansions:
     # Subscripted DELAY FIXED via MTK backend (lines 2134-2159)
     # ------------------------------------------------------------------
 
-    def test_subscripted_delay_fixed_mtk_emits_array_ode(self):
-        """DELAY FIXED on subscripted element with MTK backend uses array ODE (not pipeline)."""
+    def test_subscripted_delay_fixed_mtk_records_the_array(self):
+        """DELAY FIXED on a subscripted element with the MTK backend: the
+        input array recorded at the ticks, each element read 2 ticks later
+        (delay 2, time step 1), with no stocks of its own."""
         sr = self._sr("sector", ["S1", "S2"])
         ast = DelayFixedStructure(input=5.0, delay_time=2.0, initial=5.0)
         comp = self._sub_comp(["sector"], ast)
         elem = AbstractElement(name="DF Sub", components=[comp])
-        sb = _section_builder_from_elements([elem], subscripts=[sr], backend="mtk")
+        sb = _section_builder_from_elements([elem], subscripts=[sr])
         sb.build_section()
         eqs = [e for eqs, _ in sb.built_elements.values() for e in eqs]
-        assert any("_df_df_sub" in e for e in eqs), f"Expected delay-fixed array ODE, got {eqs}"
-        assert any("[" in d for d in sb.stock_decls)
-        u0_entries = [e for e in sb.u0_entries if "_df_df_sub" in e]
-        assert len(u0_entries) == 2, f"Expected 2 u0 entries for 2-element dim, got {sb.u0_entries}"
+        assert any("[_df_in_df_sub[_i0] ~ 5.0 for _i0 in 1:N_SECTOR]..." == e for e in eqs), eqs
+        assert any("pysd_fixed_delay(PySDRecord(_ticks, 1, 2, _i0), 5.0, t) for _i0 in 1:N_SECTOR" in e for e in eqs), eqs
+        assert not any("_df_pipe_" in d for d in sb.stock_decls)
+        assert sb._tick_records == ["_df_in_df_sub"]
+
+    def test_delay_fixed_delay_time_evaluated_at_initial_time(self):
+        """As Python PySD, a changing delay time is read at the initial time:
+        2 + 2*SIN(Time) at t = 0 is 2 -> 2 stages with time step 1."""
+        sin_time = CallStructure(function=ReferenceStructure("sin"),
+                                 arguments=(ReferenceStructure("time"),))
+        delay = ArithmeticStructure(operators=["+"], arguments=(
+            2, ArithmeticStructure(operators=["*"], arguments=(2, sin_time))))
+        ast = DelayFixedStructure(input=5.0, delay_time=delay, initial=5.0)
+        elem = AbstractElement(name="DST", components=[
+            AbstractComponent(subscripts=[[], []], ast=ast)])
+        sb = _section_builder_from_elements(
+            [elem, _make_control_element("INITIAL TIME", 0.0),
+             _make_control_element("TIME STEP", 1.0)])
+        sb.build_section()
+        eqs = [e for eqs, _ in sb.built_elements.values() for e in eqs]
+        assert "dst ~ pysd_fixed_delay(PySDRecord(_ticks, 1, 2), 5.0, t)" in eqs, eqs
 
     # ------------------------------------------------------------------
     # Subscripted SAMPLE IF TRUE (lines 2388-2415)
     # ------------------------------------------------------------------
 
-    def test_subscripted_sample_if_true_emits_array_stock(self):
-        """SAMPLE IF TRUE on subscripted element emits array-comprehension stock."""
+    def test_subscripted_sample_if_true_emits_an_array_record(self):
+        """SAMPLE IF TRUE on a subscripted element: one record of the array."""
         sr = self._sr("product", ["P1", "P2", "P3"])
         ast = SampleIfTrueStructure(condition=1.0, input=7.0, initial=0.0)
         comp = self._sub_comp(["product"], ast)
@@ -6490,11 +6229,9 @@ class TestSubscriptedExpansions:
         sb = _section_builder_from_elements([elem], subscripts=[sr])
         sb.build_section()
         eqs = [e for eqs, _ in sb.built_elements.values() for e in eqs]
-        sit_eqs = [e for e in eqs if "_sit_sit_var" in e]
-        assert sit_eqs, f"Expected SIT stock equations, got {eqs}"
-        assert any("for _i0 in 1:" in e for e in sit_eqs)
-        u0_entries = [e for e in sb.u0_entries if "_sit_" in e]
-        assert len(u0_entries) == 3, f"Expected 3 u0 entries, got {sb.u0_entries}"
+        # one record of the whole array, read element by element
+        assert any("pysd_sampled(PySDRecord(_ticks, 1, 0, _i0), 1.0, 7.0, 0.0, t) for _i0 in 1:" in e for e in eqs), eqs
+        assert not any("_sit_" in d for d in sb.stock_decls)
 
     # ------------------------------------------------------------------
     # 2D INITIAL frozen stock (lines 3244-3259)
@@ -6627,7 +6364,7 @@ class TestExceptWithStateful:
             subscripts=[[dim_name], [except_labels]],
             ast=comp1_ast,
         )
-        comp2 = AbstractComponent(subscripts=[[dim_name], []], ast=comp2_ast)
+        comp2 = AbstractComponent(subscripts=[list(except_labels), []], ast=comp2_ast)
         return AbstractElement(name=name, components=[comp1, comp2]), sr
 
     def test_except_1d_integ_emits_stock_decl(self):
@@ -6696,62 +6433,6 @@ class TestExceptWithStateful:
             f"Expected scalarize fallback equation, got {eqs}"
         )
 
-    def test_except_4d_ode_build_skips_scalarize_equation(self, tmp_path):
-        """ODE model with 4D EXCEPT element: scalarize equation is skipped in rhs! (line 4357)."""
-        import warnings
-        sr1 = _make_subscript_range("d1", ["A", "B"])
-        sr2 = _make_subscript_range("d2", ["X", "Y"])
-        sr3 = _make_subscript_range("d3", ["P", "Q"])
-        sr4 = _make_subscript_range("d4", ["M", "N"])
-        comp1 = AbstractComponent(
-            subscripts=[["d1", "d2", "d3", "d4"], [["A", "X", "P", "M"]]],
-            ast=1.0,
-        )
-        comp2 = AbstractComponent(subscripts=[["d1", "d2", "d3", "d4"], []], ast=2.0)
-        elem_4d = AbstractElement(name="4D Except", components=[comp1, comp2])
-        controls = [
-            _make_control_element("INITIAL TIME", 0.0),
-            _make_control_element("FINAL TIME", 10.0),
-            _make_control_element("TIME STEP", 1.0),
-            _make_control_element("SAVEPER", 1.0),
-        ]
-        section = _make_section(
-            elements=[elem_4d] + controls,
-            subscripts=[sr1, sr2, sr3, sr4],
-            path=tmp_path / "m4d.mdl",
-        )
-        model = AbstractModel(original_path=tmp_path / "m4d.mdl", sections=(section,))
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            jl_path = JuliaModelBuilder(model).build_model()
-        content = jl_path.read_text()
-        # The scalarize equation should NOT appear verbatim in the rhs! function
-        assert "function rhs!" in content
-
-    def test_except_1d_ode_model_alloc_needed(self, tmp_path):
-        """ODE model with 1D EXCEPT constant emits per-index alloc lines (line 4330)."""
-        sr = _make_subscript_range("sector", ["S1", "S2"])
-        comp1 = AbstractComponent(subscripts=[["sector"], [["S2"]]], ast=1.0)
-        comp2 = AbstractComponent(subscripts=[["sector"], []], ast=2.0)
-        stock = _make_stock_element("Level", 1.0, 0.0)
-        elem_exc = AbstractElement(name="Exc Const", components=[comp1, comp2])
-        controls = [
-            _make_control_element("INITIAL TIME", 0.0),
-            _make_control_element("FINAL TIME", 10.0),
-            _make_control_element("TIME STEP", 1.0),
-            _make_control_element("SAVEPER", 1.0),
-        ]
-        section = _make_section(
-            elements=[stock, elem_exc] + controls,
-            subscripts=[sr],
-            path=tmp_path / "m_exc.mdl",
-        )
-        model = AbstractModel(original_path=tmp_path / "m_exc.mdl", sections=(section,))
-        jl_path = JuliaModelBuilder(model).build_model()
-        content = jl_path.read_text()
-        assert "function rhs!" in content
-
-
 # ===========================================================================
 # JuliaSectionBuilder helper methods (low-level coverage)
 # ===========================================================================
@@ -6767,66 +6448,17 @@ class TestSectionBuilderHelpers:
     # _extract_rhs_identifiers (lines 4481, 4485)
     # ------------------------------------------------------------------
 
-    def test_extract_rhs_comment_line_returns_empty_set(self):
-        """A comment equation (starts with '#') returns an empty set (line 4481)."""
-        result = JuliaSectionBuilder._extract_rhs_identifiers("# this is a comment")
-        assert result == set()
-
-    def test_extract_rhs_assignment_style_splits_on_equals(self):
-        """An assignment-style eq without '~' splits on ' = ' to find RHS identifiers (line 4485)."""
-        result = JuliaSectionBuilder._extract_rhs_identifiers("output = input_var + scale_factor")
-        assert "input_var" in result
-        assert "scale_factor" in result
-        assert "output" not in result
-
     # ------------------------------------------------------------------
     # _topo_sort_equations circular dependencies (lines 4580-4581)
     # ------------------------------------------------------------------
-
-    def test_topo_sort_circular_deps_appended_at_end(self):
-        """Mutually-dependent equations can't be sorted; they're appended in original order (lines 4580-4581)."""
-        sb = self._sb()
-        # a depends on b, b depends on a — neither can be resolved
-        eqs = ["a ~ b + 1.0", "b ~ a + 1.0"]
-        sorted_eqs = sb._topo_sort_equations(eqs, stock_names={})
-        # Both equations must appear in the result (just appended after circular detection)
-        assert len(sorted_eqs) == 2
-        assert set(sorted_eqs) == set(eqs)
 
     # ------------------------------------------------------------------
     # _convert_eq_to_assignment malformed comprehension (line 4621)
     # ------------------------------------------------------------------
 
-    def test_convert_eq_to_assignment_comprehension_without_for_raises(self):
-        """Comprehension equation with no outer 'for' clause raises ValueError (line 4621)."""
-        sb = self._sb()
-        with pytest.raises(ValueError, match="Cannot convert comprehension"):
-            sb._convert_eq_to_assignment("[x ~ 1.0]")
-
     # ------------------------------------------------------------------
     # _convert_ode_to_du nested brackets — depth tracking (lines 4644, 4646, 4672)
     # ------------------------------------------------------------------
-
-    def test_convert_ode_to_du_1d_comprehension_for_clause_with_parens(self):
-        """for-clause with parentheses forces the backward scan to track bracket depth (lines 4644, 4646)."""
-        sb = self._sb()
-        # "size(v, 1)" in the for clause puts ')' and '(' to the right of "for ",
-        # so the backward scan encounters them BEFORE finding "for " — triggering
-        # the depth-tracking branches at lines 4644 and 4646.
-        eq = "[D(x[_i0]) ~ 1.0 for _i0 in 1:size(v, 1)]..."
-        result = sb._convert_ode_to_du(eq, stock_indices={"x": 3})
-        assert result[0] == "for _i0 in 1:size(v, 1)"
-        assert "du[3 - 1 + _i0]" in result[1]
-        assert result[2] == "end"
-
-    def test_convert_ode_to_du_comprehension_body_not_d_form_falls_back(self):
-        """Comprehension body that doesn't match D(var[idx]) falls back to replace (line 4672)."""
-        sb = self._sb()
-        eq = "[x[_i0] ~ 1.0 for _i0 in 1:N]..."
-        result = sb._convert_ode_to_du(eq, stock_indices={})
-        # Falls through to the replace fallback
-        assert len(result) == 1
-        assert " = " in result[0]
 
     # ------------------------------------------------------------------
     # _eval_ast_at_t0 and _try_eval_as_float (lines 1983-1999, 2052-2068)
@@ -7035,22 +6667,12 @@ class TestSectionBuilderHelpers:
     # Lines 4147, 4165-4172: declarations block with scalar ext_const_decls
     # ------------------------------------------------------------------
 
-    def test_declarations_block_ode_scalar_ext_const_passes_through(self):
-        """Scalar ext_const entry (no '[') hits the else branch at line 4147 in ODE declarations."""
-        sb = self._sb()
-        sb.ext_const_decls.append("const my_scalar = 3.14")
-        block = sb._declarations_block()
-        assert "# External constants" in block
-        # No "[" in value and not xlsx → line 4147: append decl as-is
-        assert "const my_scalar = 3.14" in block
-
     def test_declarations_block_mtk_ext_const(self):
         """MTK declarations block includes ext_const_decls entries (lines 4165-4172)."""
         sb = self._sb()
-        sb.backend = "mtk"  # switch to MTK mode
         sb.ext_const_decls.append("const arr_data = [1.0, 2.0]")
         sb.ext_const_decls.append("const scalar_val = 9.81")
-        block = sb._declarations_block_mtk()
+        block = sb._declarations_block()
         assert "# External constants" in block
         # "[1.0, 2.0]" has "[" and starts with "const" → line 4170: pysd_safe
         assert "pysd_safe" in block
@@ -7072,8 +6694,8 @@ class TestSectionBuilderHelpers:
         elem = AbstractElement(name="My Lookup", components=[comp1, comp2])
         sb = _section_builder_from_elements([elem], subscripts=[sr])
         sb.build_section()
-        # Placeholder interpolation should appear for the missing index C
-        assert any("LinearInterpolation([0.0], [0.0]" in d for d in sb.lookup_const_decls)
+        # NaN for the missing index C, as Python PySD
+        assert any(d.endswith("= _ -> NaN") for d in sb.lookup_const_decls)
 
     def test_subscripted_inline_lookup_2d_placeholder_for_missing_index(self):
         """When a 2D inline lookup has fewer components than dim elements, 2D placeholder is emitted (line 2632)."""
@@ -7087,8 +6709,8 @@ class TestSectionBuilderHelpers:
         elem = AbstractElement(name="2D Lookup", components=[comp1, comp2])
         sb = _section_builder_from_elements([elem], subscripts=[sr1, sr2])
         sb.build_section()
-        # Placeholder interpolation should appear for the missing indices
-        assert any("LinearInterpolation([0.0], [0.0]" in d for d in sb.lookup_const_decls)
+        # NaN for the missing indices, as Python PySD
+        assert any(d.endswith("= _ -> NaN") for d in sb.lookup_const_decls)
 
     def test_subscripted_inline_lookup_unknown_label_uses_fallback_index(self):
         """Subscripted inline lookup with unknown element label uses fallback index 1 (line 2568)."""
@@ -7129,21 +6751,35 @@ class TestSectionBuilderHelpers:
     # Lines 4077 + 4087: json data_format + mtk backend → @register_symbolic
     # ------------------------------------------------------------------
 
-    def test_lookup_block_json_mtk_emits_register_symbolic_for_lookups(self):
-        """In json+mtk mode, _lookup_block emits @register_symbolic for lookup entries (line 4077)."""
-        sb = _section_builder_from_elements([_make_element("x", 1.0)], backend="mtk")
+    def test_json_lookup_read_from_the_json(self):
+        """With the JSON data format, a table's points go to the JSON and the
+        model reads them from it; the lookup function is written as usual."""
+        sb = _section_builder_from_elements([_make_element("x", 1.0)])
         sb.data_format = "json"
-        sb._json_data["lookups"]["my_lkp"] = {"x": [0.0, 1.0], "y": [0.0, 2.0]}
-        block = sb._lookup_block()
-        assert "@register_symbolic my_lkp(x::Real)" in block
+        const, func, reg = sb._interpolation_code("my_lkp", (0.0, 1.0), (0.0, 2.0), "interpolate")
+        assert sb._json_data["lookups"]["my_lkp"] == {
+            "x": [0.0, 1.0], "y": [0.0, 2.0], "interp_type": "interpolate"}
+        assert ('LinearInterpolation(_json_floats(_model_data["lookups"]["my_lkp"]["y"]), '
+                '_json_floats(_model_data["lookups"]["my_lkp"]["x"])') in const
+        assert func == "my_lkp(x) = my_lkp_itp(x)"
+        assert reg == "@register_symbolic my_lkp(x::Real)"
 
-    def test_lookup_block_json_mtk_emits_register_symbolic_for_data(self):
-        """In json+mtk mode, _lookup_block emits @register_symbolic for data entries (line 4087)."""
-        sb = _section_builder_from_elements([_make_element("x", 1.0)], backend="mtk")
+    def test_json_data_read_from_the_json(self):
+        sb = _section_builder_from_elements([_make_element("x", 1.0)])
         sb.data_format = "json"
-        sb._json_data["data"]["my_data"] = {"time": [0.0, 1.0], "values": [3.0, 4.0]}
-        block = sb._lookup_block()
-        assert "@register_symbolic my_data(x::Real)" in block
+        const, _, _ = sb._interpolation_code("my_data", (0.0, 1.0), (3.0, float("nan")),
+                                             "hold_backward", kind="data")
+        assert sb._json_data["data"]["my_data"]["time"] == [0.0, 1.0]
+        assert '_json_floats(_model_data["data"]["my_data"]["values"])' in const
+
+    def test_json_nan_written_as_null(self, tmp_path):
+        import json
+        sb = _section_builder_from_elements([_make_element("x", 1.0)], path=tmp_path / "m.mdl")
+        sb.data_format = "json"
+        sb._interpolation_code("my_data", (0.0, 1.0), (3.0, float("nan")),
+                               "interpolate", kind="data")
+        data = json.loads(sb._write_data_json().read_text())
+        assert data["data"]["my_data"]["values"] == [3.0, None]
 
     # ------------------------------------------------------------------
     # Line 1619: EXCEPT 2D continue when all covered rows are excluded
@@ -7327,9 +6963,9 @@ class TestSectionBuilderHelpers:
         result = sb._read_get_constants_piecewise_nd(
             elem, "pc_const", gcs_comps=[], lit_comps=[lit1, lit2, lit3]
         )
-        # Result should be a Julia array literal covering the 2×2 grid
+        # Result should be the values over the 2×2 grid
         assert result is not None
-        assert "[" in result
+        assert result.shape == (2, 2)
 
     # ------------------------------------------------------------------
     # Line 1736: EXCEPT 3D continue when all covered rows are excluded
@@ -7353,3 +6989,1361 @@ class TestSectionBuilderHelpers:
         assert not any("99.0" in e for e in eqs)
         # comp1's equations must appear
         assert any("1.0" in e for e in eqs)
+
+
+class TestNdArrayLayout:
+    """Multi-dimensional arrays: state layout, per-element arrays, positional subscripts."""
+
+    def _sb(self):
+        return _section_builder_from_elements([_make_element("x", 1.0)])
+
+    def test_ndarray_component_eqs_maps_values_to_covered_cells(self):
+        """A (3, 2) array defined for x[A, B, e2] fills cells [i, j, 2] in order."""
+        import numpy as np
+        eqs = JuliaSectionBuilder._ndarray_component_eqs(
+            "x", np.array([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]),
+            [[1, 2, 3], [1, 2], [2]],
+        )
+        assert eqs == [
+            "x[1, 1, 2] ~ 1.0", "x[1, 2, 2] ~ 2.0",
+            "x[2, 1, 2] ~ 3.0", "x[2, 2, 2] ~ 4.0",
+            "x[3, 1, 2] ~ 5.0", "x[3, 2, 2] ~ 6.0",
+        ]
+
+    def test_ndarray_component_eqs_rejects_non_arrays_and_wrong_sizes(self):
+        """Scalars and arrays that don't fit the covered cells fall back (None)."""
+        import numpy as np
+        assert JuliaSectionBuilder._ndarray_component_eqs("x", 1.0, [[1], [1, 2]]) is None
+        assert JuliaSectionBuilder._ndarray_component_eqs(
+            "x", np.array([1.0, 2.0, 3.0]), [[1], [1, 2]]) is None
+
+    def test_aggregation_subscripts_are_positional(self):
+        """io_matrix[sector1, sector!] keeps the reference's order even when the
+        declaration is [sector, sector1] and both ranges have the same elements
+        (transposition: output2[sector1] = SUM(input[sector!]*io_matrix[sector1, sector!]))."""
+        ns = JuliaNamespaceManager()
+        ns.add_to_namespace("io matrix")
+        elems = ["agriculture", "industry", "transport"]
+        v = JuliaASTVisitor(
+            ns, InlineLookupRegistry(), set(),
+            active_subs={"sector1": "_i0"},
+            var_dims={"io_matrix": ["sector", "sector1"]},
+            subs_sizes={"sector": 3, "sector1": 3},
+            subs_elems={"sector": elems, "sector1": elems},
+        )
+        node = ReferenceStructure(
+            "io matrix",
+            subscripts=SubscriptsReferenceStructure(subscripts=["sector1", "sector!"]),
+        )
+        assert v.visit(node) == "[io_matrix[_i0, _ii0] for _ii0 in 1:N_SECTOR]"
+
+    def test_aggregation_falls_back_to_size_match_when_not_positional(self):
+        """When a position can't be resolved (a range that is neither active nor
+        aggregated), indices fall back to matching the declared dims by size."""
+        ns = JuliaNamespaceManager()
+        ns.add_to_namespace("io matrix")
+        v = JuliaASTVisitor(
+            ns, InlineLookupRegistry(), set(),
+            var_dims={"io_matrix": ["sector", "region"]},
+            subs_sizes={"sector": 3, "sector_x": 3, "region": 2},
+            subs_elems={"sector": ["a", "b", "c"], "sector_x": ["a", "b", "c"],
+                        "region": ["r1", "r2"]},
+        )
+        node = ReferenceStructure(
+            "io matrix",
+            subscripts=SubscriptsReferenceStructure(subscripts=["sector_x!", "region"]),
+        )
+        assert v.visit(node) == "[io_matrix[_ii0] for _ii0 in 1:N_SECTOR_X]"
+
+    def test_aggregation_element_label_found_in_another_declared_dim(self):
+        """An element label that doesn't belong to the dim at its position is
+        resolved in whichever declared dim contains it."""
+        ns = JuliaNamespaceManager()
+        ns.add_to_namespace("energy")
+        v = JuliaASTVisitor(
+            ns, InlineLookupRegistry(), set(),
+            var_dims={"energy": ["fuels", "modes"]},
+            subs_sizes={"fuels": 2, "modes": 3},
+            subs_elems={"fuels": ["heat", "gas"], "modes": ["car", "bus", "train"]},
+        )
+        node = ReferenceStructure(
+            "energy",
+            subscripts=SubscriptsReferenceStructure(subscripts=["bus", "fuels!"]),
+        )
+        # "bus" is element 2 of modes; positions are kept as written
+        assert v.visit(node) == "[energy[2, _ii0] for _ii0 in 1:N_FUELS]"
+
+    def test_aggregation_falls_back_to_position_when_no_size_matches(self):
+        """Last resort: neither name nor size identifies the declared dim, so
+        the aggregation loop variable is used in declaration order."""
+        ns = JuliaNamespaceManager()
+        ns.add_to_namespace("io matrix")
+        v = JuliaASTVisitor(
+            ns, InlineLookupRegistry(), set(),
+            var_dims={"io_matrix": ["sector", "region"]},
+            subs_sizes={"sector": 3, "sector_y": 4, "region": 2},
+            subs_elems={"sector": ["a", "b", "c"], "sector_y": ["a", "b", "c", "d"],
+                        "region": ["r1", "r2"]},
+        )
+        node = ReferenceStructure(
+            "io matrix",
+            subscripts=SubscriptsReferenceStructure(subscripts=["sector_y!", "region"]),
+        )
+        assert v.visit(node) == "[io_matrix[_ii0] for _ii0 in 1:N_SECTOR_Y]"
+
+
+class TestAggregationOverEquationDims:
+    """SUM(x[B!]) inside an equation over B sums the whole dimension (SDXorg/pysd#504)."""
+
+    def _visitor(self, names, active, var_dims, sizes):
+        ns = JuliaNamespaceManager()
+        for n in names:
+            ns.add_to_namespace(n)
+        return JuliaASTVisitor(
+            ns, InlineLookupRegistry(), set(),
+            active_subs=active, var_dims=var_dims, subs_sizes=sizes,
+        )
+
+    @staticmethod
+    def _sum(arg):
+        return CallStructure(function=ReferenceStructure("SUM"), arguments=[arg])
+
+    @staticmethod
+    def _ref(name, *subs):
+        return ReferenceStructure(name, subscripts=SubscriptsReferenceStructure(subscripts=subs))
+
+    def test_sum_over_the_equation_dimension_gets_its_own_index(self):
+        """share[A,B] = weight[B] / SUM(weight[B!]): the SUM loops over all of B."""
+        v = self._visitor(["weight"], {"A": "_i0", "B": "_i1"},
+                          {"weight": ["B"]}, {"A": 2, "B": 3})
+        assert v.visit(self._sum(self._ref("weight", "B!"))) == \
+            "pysd_sum(weight[_ii0] for _ii0 in 1:N_B)"
+
+    def test_plain_reference_inside_the_sum_keeps_the_equation_index(self):
+        """Inside SUM(x[A, B!] * y[B]), y[B] is the equation's B, B! the summed one."""
+        v = self._visitor(["x", "y"], {"A": "_i0", "B": "_i1"},
+                          {"x": ["A", "B"], "y": ["B"]}, {"A": 2, "B": 3})
+        node = self._sum(ArithmeticStructure(
+            operators=["*"], arguments=[self._ref("x", "A", "B!"), self._ref("y", "B")]))
+        assert v.visit(node) == "pysd_sum_seq((x[_i0, _ii0] * y[_i1]) for _ii0 in 1:N_B)"
+
+    def test_sum_over_two_dimensions_in_numpy_order(self):
+        """SUM(x[A!, B!]) adds the elements as numpy (Python PySD): the last
+        subscript varies fastest, so B's loop comes first in the generator."""
+        v = self._visitor(["x"], {}, {"x": ["A", "B"]}, {"A": 2, "B": 3})
+        assert v.visit(self._sum(self._ref("x", "A!", "B!"))) == \
+            "pysd_sum(x[_ii0, _ii1] for _ii1 in 1:N_B, _ii0 in 1:N_A)"
+
+    def test_sum_over_a_first_subscript_adds_in_sequence(self):
+        """total[A] = SUM(x[B!, A]): B! is not the array's last dimension, so
+        numpy adds row after row (pysd_sum_seq); SUM(x[A, B!]) is pairwise."""
+        v = self._visitor(["x"], {"A": "_i0"}, {"x": ["B", "A"]}, {"A": 2, "B": 3})
+        assert v.visit(self._sum(self._ref("x", "B!", "A"))) == \
+            "pysd_sum_seq(x[_ii0, _i0] for _ii0 in 1:N_B)"
+        v = self._visitor(["x"], {"A": "_i0"}, {"x": ["A", "B"]}, {"A": 2, "B": 3})
+        assert v.visit(self._sum(self._ref("x", "A", "B!"))) == \
+            "pysd_sum(x[_i0, _ii0] for _ii0 in 1:N_B)"
+
+    def test_sum_order_follows_the_operands(self):
+        """y[B!] * x[A, B!] is an array (B!, A) in Python: added in sequence."""
+        v = self._visitor(["x", "y"], {"A": "_i0"}, {"x": ["A", "B"], "y": ["B"]},
+                          {"A": 2, "B": 3})
+        node = self._sum(ArithmeticStructure(
+            operators=["*"], arguments=[self._ref("y", "B!"), self._ref("x", "A", "B!")]))
+        assert v.visit(node).startswith("pysd_sum_seq(")
+
+    def test_bang_function_call_over_the_equation_dimension(self):
+        """A subscripted call f[B!](...) in an equation over B loops over all of B."""
+        v = self._visitor(["f"], {"B": "_i1"}, {"f": ["B"]}, {"B": 3})
+        node = CallStructure(function=self._ref("f", "B!"), arguments=[1.0])
+        result = v.visit(node)
+        assert "_ii0 in 1:N_B" in result and "_i1" not in result
+
+
+class TestModulo:
+    """Vensim MODULO keeps the sign of x (Python PySD: x - QUANTUM(x, m))."""
+
+    def test_modulo_is_x_minus_quantum(self):
+        v, *_ = _visitor_with_namespace(["stocka"])
+        node = CallStructure(
+            function=ReferenceStructure(reference="MODULO"),
+            arguments=[ReferenceStructure("stocka"), 3])
+        assert v.visit(node) == "(stocka - pysd_quantum(stocka, 3.0))"
+
+
+class TestPowerPrecedence:
+    """Vensim reads -2^2 as -(2^2) = -4; PySD's parser folds the literal into -2."""
+
+    def test_negative_literal_base_is_negated_after_the_power(self):
+        v, *_ = _visitor_with_namespace()
+        node = ArithmeticStructure(operators=["^"], arguments=[-2, 2])
+        assert v.visit(node) == "(-pysd_power(2.0, 2.0))"
+
+    def test_positive_literal_base_unchanged(self):
+        v, *_ = _visitor_with_namespace()
+        node = ArithmeticStructure(operators=["^"], arguments=[2, 3])
+        assert v.visit(node) == "pysd_power(2.0, 3.0)"
+
+    def test_variable_base_is_not_negated(self):
+        """x^2 with x = -2 is 4 (pysd_power handles the sign of a variable base)."""
+        v, *_ = _visitor_with_namespace(["x"])
+        node = ArithmeticStructure(operators=["^"], arguments=[ReferenceStructure("x"), 2])
+        assert v.visit(node) == "pysd_power(x, 2.0)"
+
+
+class TestNonNegativeStocks:
+    """XMILE non-negative stocks: the flow is limited to -stock / time_step,
+    so an Euler step never takes the stock below zero (as NonNegativeInteg)."""
+
+    @staticmethod
+    def _equations(elements, name, **kwargs):
+        sb = _section_builder_from_elements(elements, **kwargs)
+        sb.build_section()
+        return sb.built_elements[name][0]
+
+    def test_scalar_non_negative_stock_limits_its_flow(self):
+        integ = IntegStructure(flow=ReferenceStructure("Outflow"), initial=10.0,
+                               non_negative=True)
+        stock = AbstractElement(name="Stock", components=[
+            AbstractComponent(subscripts=[[], []], ast=integ)])
+        eqs = self._equations([stock, _make_element("Outflow", -3.0)], "stock")
+        assert "D(stock) ~ max(outflow, -stock / time_step)" in eqs
+
+    def test_regular_stock_is_unchanged(self):
+        stock = _make_stock_element("Stock", ReferenceStructure("Outflow"), 10.0)
+        eqs = self._equations([stock, _make_element("Outflow", -3.0)], "stock")
+        assert "D(stock) ~ outflow" in eqs
+
+    def test_subscripted_non_negative_stock_limits_each_element(self):
+        integ = IntegStructure(
+            flow=ReferenceStructure("Outflow", subscripts=(["dim"],)),
+            initial=10.0, non_negative=True)
+        stock = _make_subscripted_element("Stock", integ, "dim")
+        outflow = _make_subscripted_element("Outflow", -3.0, "dim")
+        eqs = self._equations([stock, outflow], "stock",
+                              subscripts=[_make_subscript_range("dim", ["a", "b"])])
+        assert any("max(" in e and "-stock[_i0] / time_step)" in e for e in eqs), eqs
+
+
+class TestSubscriptedDelayFixedArguments:
+    """R delayed subs[Dim1] = DELAY FIXED(R subs[Dim1], 7, R subs[Dim1])
+    (test-models forecast): input and initial value are read per element."""
+
+    def test_pipeline_reads_each_element(self, tmp_path):
+        dim1 = _make_subscript_range("Dim1", ["A", "B"])
+        r = AbstractElement(name="R subs", components=[
+            AbstractComponent(subscripts=(["Dim1"], []), ast=np.array([1.0, 2.0]))])
+        ref = ReferenceStructure("R subs", SubscriptsReferenceStructure(("Dim1",)))
+        delayed = AbstractElement(name="R delayed subs", components=[
+            AbstractComponent(subscripts=(["Dim1"], []),
+                              ast=DelayFixedStructure(ref, 2.0, ref))])
+        controls = [
+            _make_control_element("INITIAL TIME", 0.0),
+            _make_control_element("FINAL TIME", 4.0),
+            _make_control_element("TIME STEP", 1.0),
+            _make_control_element("SAVEPER", 1.0),
+        ]
+        section = _make_section(elements=[r, delayed] + controls,
+                                subscripts=[dim1], path=tmp_path / "m.mdl")
+        model = AbstractModel(original_path=tmp_path / "m.mdl", sections=(section,))
+        content = JuliaModelBuilder(model).build_model().read_text()
+        # the input recorded at the ticks is each element's, and so is the
+        # initial value read before the first two ticks
+        assert "[_df_in_r_delayed_subs[_i0] ~ r_subs[_i0] for _i0 in 1:N_DIM1]..." in content
+        assert "pysd_fixed_delay(PySDRecord(_ticks, 1, 2, _i0), r_subs[_i0], t)" in content
+
+
+class TestSumOverSubrange:
+    """total = SUM(generation[SUB!]): the sum
+    over a subrange reads the subrange's elements of a variable defined over
+    the full range, not its first elements."""
+
+    def test_sum_reads_subrange_elements(self, tmp_path):
+        tech = _make_subscript_range("Tech", ["A", "B", "C", "D"])
+        var = _make_subscript_range("Var", ["C", "D"])
+        gen = AbstractElement(name="Gen", components=[
+            AbstractComponent(subscripts=(["Tech"], []),
+                              ast=np.array([1.0, 2.0, 3.0, 4.0]))])
+        total = AbstractElement(name="Total", components=[
+            AbstractComponent(subscripts=([], []), ast=CallStructure(
+                ReferenceStructure("sum"),
+                (ReferenceStructure("Gen", SubscriptsReferenceStructure(("Var!",))),)))])
+        controls = [
+            _make_control_element("INITIAL TIME", 0.0),
+            _make_control_element("FINAL TIME", 1.0),
+            _make_control_element("TIME STEP", 1.0),
+            _make_control_element("SAVEPER", 1.0),
+        ]
+        section = _make_section(elements=[gen, total] + controls,
+                                subscripts=[tech, var], path=tmp_path / "m.mdl")
+        model = AbstractModel(original_path=tmp_path / "m.mdl", sections=(section,))
+        content = JuliaModelBuilder(model).build_model().read_text()
+        assert "pysd_sum(gen[_ii0 + 2] for _ii0 in 1:N_VAR)" in content, content
+
+
+class TestPartsOverSubranges:
+    """x[Disp, Mat] = 0; x[Var, Mat] = y[Var, Mat] + 1: each part covers
+    its own subrange; the second part used to be dropped."""
+
+    def test_each_part_covers_its_subrange(self, tmp_path):
+        tech = _make_subscript_range("Tech", ["A", "B", "C", "D"])
+        disp = _make_subscript_range("Disp", ["A", "B"])
+        var = _make_subscript_range("Var", ["C", "D"])
+        mat = _make_subscript_range("Mat", ["m1", "m2"])
+        y = AbstractElement(name="Y", components=[
+            AbstractComponent(subscripts=(["Tech", "Mat"], []),
+                              ast=np.arange(1.0, 9.0).reshape(4, 2))])
+        x = AbstractElement(name="X", components=[
+            AbstractComponent(subscripts=(["Disp", "Mat"], []), ast=0.0),
+            AbstractComponent(subscripts=(["Var", "Mat"], []), ast=ArithmeticStructure(
+                operators=["+"], arguments=(
+                    ReferenceStructure("Y", SubscriptsReferenceStructure(("Var", "Mat"))),
+                    1.0)))])
+        controls = [
+            _make_control_element("INITIAL TIME", 0.0),
+            _make_control_element("FINAL TIME", 1.0),
+            _make_control_element("TIME STEP", 1.0),
+            _make_control_element("SAVEPER", 1.0),
+        ]
+        section = _make_section(elements=[y, x] + controls,
+                                subscripts=[tech, disp, var, mat], path=tmp_path / "m.mdl")
+        model = AbstractModel(original_path=tmp_path / "m.mdl", sections=(section,))
+        content = JuliaModelBuilder(model).build_model().read_text()
+        assert "[x[_i0, _i1] ~ 0.0 for _i0 in [1, 2], _i1 in 1:N_MAT]..." in content, content
+        assert ("[x[_i0, _i1] ~ (y[_i0, _i1] + 1.0) for _i0 in [3, 4], _i1 in 1:N_MAT]..."
+                in content), content
+
+
+class TestConstantAndEquationParts:
+    """x[A] = GET DIRECT CONSTANTS(...); x[B] = y * 2; ...: every element gets its own part, instead of
+    the first constant everywhere."""
+
+    def test_each_element_gets_its_part(self, tmp_path):
+        tech = _make_subscript_range("Tech", ["A", "B", "C"])
+        y = AbstractElement(name="Y", components=[
+            AbstractComponent(subscripts=([], []), ast=5.0)])
+        x = AbstractElement(name="X", components=[
+            AbstractComponent(subscripts=(["A"], []), ast=GetConstantsStructure(
+                file="data.xlsx", tab="S", cell="B2")),
+            AbstractComponent(subscripts=(["B"], []), ast=ArithmeticStructure(
+                operators=["*"], arguments=(ReferenceStructure("Y"), 2.0))),
+            AbstractComponent(subscripts=(["C"], []), ast=GetConstantsStructure(
+                file="data.xlsx", tab="S", cell="B3")),
+        ])
+        controls = [
+            _make_control_element("INITIAL TIME", 0.0),
+            _make_control_element("FINAL TIME", 1.0),
+            _make_control_element("TIME STEP", 1.0),
+            _make_control_element("SAVEPER", 1.0),
+        ]
+        section = _make_section(elements=[y, x] + controls,
+                                subscripts=[tech], path=tmp_path / "m.mdl")
+        model = AbstractModel(original_path=tmp_path / "m.mdl", sections=(section,))
+        content = JuliaModelBuilder(model).build_model().read_text()
+        assert ('const _x_constant_0 = pysd_safe(pysd_xlsx_read_constant('
+                'joinpath(@__DIR__, "data.xlsx"), "S", "B2"))') in content, content
+        assert "x[1] ~ _x_constant_0" in content
+        assert "x[2] ~ (y * 2.0)" in content
+        assert "x[3] ~ _x_constant_2" in content
+
+
+class TestDataPartsOrder:
+    """share[liquids] = GET DIRECT DATA(...), share[solids] = ...,
+    share[gases] = ... over a range (liquids, gases, solids): each series sits at its
+    element's position, not in definition order."""
+
+    def test_series_at_element_positions(self, tmp_path):
+        fuels = _make_subscript_range("Fuels", ["liquids", "gases", "solids", "heat"])
+
+        def part(label, cell):
+            return AbstractData(subscripts=([label], []), ast=GetDataStructure(
+                file="data.xlsx", tab="S", time_row_or_col="time", cell=cell))
+
+        elem = AbstractElement(name="Share", components=[
+            part("liquids", "l"), part("solids", "s"), part("gases", "g")])
+        sb = _section_builder_from_elements([elem], subscripts=[fuels],
+                                            path=tmp_path / "m.mdl")
+        sb.build_section()
+        assert "const share_fns = [share_1_fns, share_3_fns, share_2_fns, [_ -> NaN]]" \
+            in sb.lookup_const_decls, sb.lookup_const_decls
+
+
+class TestFlatArrayAuxiliary:
+    """initial population tabbed array[country, blood] = TABBED ARRAY(...)
+    (test-models tabbed_arrays): a flat list of values fills the array row by row."""
+
+    def test_flat_values_fill_rows(self, tmp_path):
+        rows = _make_subscript_range("country", ["c1", "c2"])
+        cols = _make_subscript_range("blood", ["b1", "b2", "b3"])
+        elem = AbstractElement(name="tabbed", components=[
+            AbstractComponent(subscripts=(["country", "blood"], []),
+                              ast=np.arange(1.0, 7.0))])
+        controls = [
+            _make_control_element("INITIAL TIME", 0.0),
+            _make_control_element("FINAL TIME", 1.0),
+            _make_control_element("TIME STEP", 1.0),
+            _make_control_element("SAVEPER", 1.0),
+        ]
+        section = _make_section(elements=[elem] + controls,
+                                subscripts=[rows, cols], path=tmp_path / "m.mdl")
+        model = AbstractModel(original_path=tmp_path / "m.mdl", sections=(section,))
+        content = JuliaModelBuilder(model).build_model().read_text()
+        # numbers for every element: one array
+        assert "tabbed[1, 3] ~ 3.0" in content and "tabbed[2, 1] ~ 4.0" in content
+
+
+class TestGetTimeValue:
+    """GET TIME VALUE(0, (dim - 20)/3, 0) (test-models get_time_value): the
+    current time plus the offset, as Python PySD."""
+
+    def test_current_time_plus_offset(self):
+        v, *_ = _visitor_with_namespace(["offset"])
+        node = CallStructure(function=ReferenceStructure("GET TIME VALUE"),
+                             arguments=[0, ReferenceStructure("offset"), 0])
+        assert v.visit(node) == "(t + offset)"
+
+    def test_unsupported_combination_warns(self):
+        v, *_ = _visitor_with_namespace()
+        node = CallStructure(function=ReferenceStructure("GET TIME VALUE"),
+                             arguments=[2, 0, 1])
+        with pytest.warns(UserWarning, match="GET TIME VALUE.*will crash"):
+            assert v.visit(node) == 'pysd_not_implemented("GET TIME VALUE(2, offset, 1)")'
+
+
+class TestVectorFunctions:
+    """VECTOR RANK(revenue[Region, company], 1) in ranks[Region, scompany]
+    (test-models vector_order): ranks along the last subscript."""
+
+    def _visitor(self):
+        v = JuliaASTVisitor(
+            JuliaNamespaceManager(), InlineLookupRegistry(), set(),
+            active_subs={"Region": "_i0", "scompany": "_i1"},
+            subs_elems={"Region": ["r1", "r2"], "company": ["a", "b", "c"],
+                        "scompany": ["s1", "s2", "s3"]},
+            var_dims={"revenue": ["Region", "company"], "order": ["Region", "scompany"]})
+        v.namespace.add_to_namespace("revenue")
+        v.namespace.add_to_namespace("order")
+        return v
+
+    def test_rank_along_the_last_subscript(self):
+        v = self._visitor()
+        node = CallStructure(function=ReferenceStructure("VECTOR RANK"), arguments=[
+            ReferenceStructure("revenue", SubscriptsReferenceStructure(("Region", "company"))), 1])
+        assert v.visit(node) == (
+            "pysd_vector_rank([revenue[_i0, _v] for _v in 1:N_COMPANY], 1.0)[_i1]")
+
+    def test_reorder_builds_both_vectors(self):
+        v = self._visitor()
+        node = CallStructure(function=ReferenceStructure("VECTOR REORDER"), arguments=[
+            ReferenceStructure("revenue", SubscriptsReferenceStructure(("Region", "company"))),
+            ReferenceStructure("order", SubscriptsReferenceStructure(("Region", "scompany")))])
+        assert v.visit(node) == (
+            "pysd_vector_reorder([revenue[_i0, _v] for _v in 1:N_COMPANY], "
+            "[order[_i0, _v] for _v in 1:N_COMPANY])[_i1]")
+
+
+class TestSubscriptedAllocation:
+    """allocation[branch] = ALLOCATE AVAILABLE(demand[branch], priority[branch, ptype], 10)
+    (test-models allocate_available): the request is a vector along branch, the
+    priority profiles a branch x profile matrix, and each cell takes its share."""
+
+    def test_allocate_available_along_the_last_dimension(self, tmp_path):
+        branch = _make_subscript_range("branch", ["Boston", "Dayton"])
+        profile = _make_subscript_range("pprofile", ["ptype", "ppriority", "pwidth", "pextra"])
+        demand = AbstractElement(name="demand", components=[
+            AbstractComponent(subscripts=(["branch"], []), ast=np.array([5.0, 7.0]))])
+        priority = AbstractElement(name="priority", components=[
+            AbstractComponent(subscripts=(["branch", "pprofile"], []),
+                              ast=np.array([[1.0, 5.0, 2.0, 0.0], [1.0, 7.0, 2.0, 0.0]]))])
+        ref = lambda name, subs: ReferenceStructure(name, SubscriptsReferenceStructure(subs))
+        allocation = AbstractElement(name="allocation", components=[
+            AbstractComponent(subscripts=(["branch"], []), ast=AllocateAvailableStructure(
+                ref("demand", ("branch",)), ref("priority", ("branch", "ptype")), 10.0))])
+        controls = [
+            _make_control_element("INITIAL TIME", 0.0),
+            _make_control_element("FINAL TIME", 1.0),
+            _make_control_element("TIME STEP", 1.0),
+            _make_control_element("SAVEPER", 1.0),
+        ]
+        section = _make_section(elements=[demand, priority, allocation] + controls,
+                                subscripts=[branch, profile], path=tmp_path / "m.mdl")
+        model = AbstractModel(original_path=tmp_path / "m.mdl", sections=(section,))
+        content = JuliaModelBuilder(model).build_model().read_text()
+        assert ("[allocation[_i0] ~ _allocate_available([demand[_v] for _v in 1:N_BRANCH], "
+                "[priority[_v, _p] for _v in 1:N_BRANCH, _p in 1:4], 10.0, _i0) "
+                "for _i0 in 1:N_BRANCH]...") in content
+
+
+class TestModuleConstantsNotShadowed:
+    """var2[Dim1, Dim2] = WITH LOOKUP(var1[Dim1, Dim2], …) with var1 a GET DIRECT
+    CONSTANTS array (test-models with_lookup): var1 is read from the module-level
+    constant, not from a local array of zeros."""
+
+    def test_external_constant_is_not_reallocated(self, tmp_path):
+        import shutil, warnings
+        src = _REPO.joinpath("tests/test-models/tests/with_lookup")
+        if not src.exists():
+            pytest.skip("with_lookup test model not found")
+        for f in src.iterdir():
+            shutil.copy(f, tmp_path / f.name)
+        from pysd import translate_to_julia
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            content = translate_to_julia(tmp_path / "test_with_lookup.mdl", backend="mtk").read_text()
+        assert 'const var1 = pysd_safe(pysd_xlsx_read_constant(' in content
+        assert "var1 = pysd_safe(fill(NaN" not in content
+
+
+class TestConstantsDefinedInParts:
+    """var4[t2] = GET DIRECT CONSTANTS(…), var4[subdim] = …, var4[t4] = …
+    with subdim: t3, t1 (test-models get_values_order): each definition goes
+    to its elements' positions, whatever order they are written in."""
+
+    def test_parts_are_placed_by_element(self, tmp_path):
+        dim = _make_subscript_range("Dimension", ["t1", "t2", "t3", "t4"])
+        sub = _make_subscript_range("subdim", ["t3", "t1"])
+        gcs = lambda cell: GetConstantsStructure("inputs.xlsx", "Sheet1", cell)
+        elem = AbstractElement(name="var4", components=[
+            AbstractComponent(subscripts=(["t2"], []), ast=gcs("var2t2")),
+            AbstractComponent(subscripts=(["subdim"], []), ast=gcs("var4subdim*")),
+            AbstractComponent(subscripts=(["t4"], []), ast=7.0),
+        ])
+        controls = [
+            _make_control_element("INITIAL TIME", 0.0),
+            _make_control_element("FINAL TIME", 1.0),
+            _make_control_element("TIME STEP", 1.0),
+            _make_control_element("SAVEPER", 1.0),
+        ]
+        section = _make_section(elements=[elem] + controls,
+                                subscripts=[dim, sub], path=tmp_path / "m.mdl")
+        model = AbstractModel(original_path=tmp_path / "m.mdl", sections=(section,))
+        content = JuliaModelBuilder(model).build_model().read_text()
+        assert "_v[[2]] .= pysd_xlsx_read_constant(" in content
+        assert ('_v[[3, 1]] .= pysd_xlsx_read_constant(joinpath(@__DIR__, "inputs.xlsx"), "Sheet1", '
+                '"var4subdim"; transpose=true)') in content
+        assert "_v[[4]] .= 7.0" in content
+
+
+class TestVectorSelect:
+    """VECTOR SELECT(selection[dim1!], expression[dim2!], -1, 0, 0) (test-models
+    vector_select): both arrays cover dim1 x dim2, as in Python PySD."""
+
+    def test_selection_and_expression_over_different_dimensions(self):
+        v = JuliaASTVisitor(
+            JuliaNamespaceManager(), InlineLookupRegistry(), set(),
+            subs_elems={"dim1": ["a", "b", "c"], "dim2": ["x", "y"]},
+            var_dims={"sel": ["dim1"], "expr": ["dim2"]})
+        v.namespace.add_to_namespace("sel")
+        v.namespace.add_to_namespace("expr")
+        node = CallStructure(function=ReferenceStructure("VECTOR SELECT"), arguments=[
+            ReferenceStructure("sel", SubscriptsReferenceStructure(("dim1!",))),
+            ReferenceStructure("expr", SubscriptsReferenceStructure(("dim2!",))),
+            -1, 0, 0])
+        assert v.visit(node) == (
+            "pysd_vector_select([sel[_ii0] for _ii0 in 1:N_DIM1, _ii1 in 1:N_DIM2], "
+            "[expr[_ii1] for _ii0 in 1:N_DIM1, _ii1 in 1:N_DIM2], -1.0, 0.0, 0.0)")
+    def test_power_chain_is_right_associative(self):
+        """Vensim (like Python's **) reads 30^c^c as 30^(c^c)."""
+        v, *_ = _visitor_with_namespace(["cons"])
+        node = ArithmeticStructure(
+            operators=["^", "^"],
+            arguments=[30, ReferenceStructure("cons"), ReferenceStructure("cons")])
+        assert v.visit(node) == "pysd_power(30.0, pysd_power(cons, cons))"
+
+    def test_power_chain_with_negative_literal_base(self):
+        """-2^3^2 is -(2^(3^2))."""
+        v, *_ = _visitor_with_namespace()
+        node = ArithmeticStructure(operators=["^", "^"], arguments=[-2, 3, 2])
+        assert v.visit(node) == "(-pysd_power(2.0, pysd_power(3.0, 2.0)))"
+
+
+class TestCellBlock:
+    """A top-left cell becomes the block of cells the variable reads (as Python PySD)."""
+
+    def test_1d_reads_a_row(self):
+        assert _cell_block("A1", {"dim1c": ["C", "D", "E"]}, False) == "A1:C1"
+
+    def test_1d_transposed_reads_a_column(self):
+        assert _cell_block("B2", {"d": ["x", "y", "z"]}, True) == "B2:B4"
+
+    def test_2d_reads_rows_by_columns(self):
+        assert _cell_block("C3", {"r": ["a", "b"], "c": ["x", "y", "z"]}, False) == "C3:E4"
+
+    def test_2d_transposed(self):
+        assert _cell_block("C3", {"r": ["a", "b"], "c": ["x", "y", "z"]}, True) == "C3:D5"
+
+    def test_length_one_dimensions_are_ignored(self):
+        assert _cell_block("A1", {"one": ["a"], "d": ["x", "y"]}, False) == "A1:B1"
+
+    def test_columns_past_z(self):
+        assert _cell_block("Y1", {"d": list("abcd")}, False) == "Y1:AB1"
+
+    def test_named_range_and_scalars_unchanged(self):
+        assert _cell_block("my_range", {"d": ["x", "y"]}, False) == "my_range"
+        assert _cell_block("A1", {}, False) == "A1"
+        assert _cell_block("$B$2", {"d": ["x", "y"]}, False) == "B2:C2"
+
+
+class TestSubrangeIndexInParentVariable:
+    """POPULATION[ALL BUT YOUNGEST] = INTEG(aging[PREVIOUS COHORT] - aging[ALL BUT YOUNGEST], …)
+    with aging over the whole AGE range (test-models subscript_mapping_simple):
+    the subrange element must index aging by its position in AGE."""
+
+    def test_stock_over_subrange_reads_parent_variable(self, tmp_path):
+        age = _make_subscript_range("AGE", ["INFANT", "CHILD", "TEEN"])
+        older = _make_subscript_range("ALL BUT YOUNGEST", ["CHILD", "TEEN"])
+        previous = AbstractSubscriptRange(
+            name="PREVIOUS COHORT", subscripts=["INFANT", "CHILD"],
+            mapping=["ALL BUT YOUNGEST"])
+
+        def ref(name, sub):
+            return ReferenceStructure(name, SubscriptsReferenceStructure((sub,)))
+
+        aging = AbstractElement(name="aging", components=[
+            AbstractComponent(subscripts=(["AGE"], []), ast=np.array([300.0, 280.0, 200.0]))])
+        population = AbstractElement(name="POPULATION", components=[
+            AbstractComponent(subscripts=(["INFANT"], []), ast=IntegStructure(
+                flow=ArithmeticStructure(["-"], [10.0, ref("aging", "INFANT")]), initial=1.0)),
+            AbstractComponent(subscripts=(["ALL BUT YOUNGEST"], []), ast=IntegStructure(
+                flow=ArithmeticStructure(["-"], [ref("aging", "PREVIOUS COHORT"),
+                                                 ref("aging", "ALL BUT YOUNGEST")]),
+                initial=1.0)),
+        ])
+        controls = [
+            _make_control_element("INITIAL TIME", 0.0),
+            _make_control_element("FINAL TIME", 10.0),
+            _make_control_element("TIME STEP", 1.0),
+            _make_control_element("SAVEPER", 1.0),
+        ]
+        section = _make_section(
+            elements=[aging, population] + controls,
+            subscripts=[age, older, previous], path=tmp_path / "m.mdl")
+        model = AbstractModel(original_path=tmp_path / "m.mdl", sections=(section,))
+        content = JuliaModelBuilder(model).build_model().read_text()
+        assert "(aging[1] - aging[2])" in content      # CHILD: from INFANT, to TEEN
+        assert "(aging[2] - aging[3])" in content      # TEEN: from CHILD, out of TEEN
+
+
+class TestSubrangeLoopIndexInParentVariable:
+    """lower values[lower] = value per layer[lower] with value per layer over Layers
+    (test-models subrange_merge): the loop over `lower` must be shifted into Layers."""
+
+    def _build(self, tmp_path, sub_elems):
+        layers = _make_subscript_range("Layers", ["L1", "L2", "L3", "L4"])
+        sub = _make_subscript_range("sub", sub_elems)
+        values = AbstractElement(name="value per layer", components=[
+            AbstractComponent(subscripts=(["Layers"], []), ast=np.array([1.0, 2.0, 3.0, 4.0]))])
+        target = AbstractElement(name="sub values", components=[
+            AbstractComponent(subscripts=(["sub"], []), ast=ReferenceStructure(
+                "value per layer", SubscriptsReferenceStructure(("sub",))))])
+        controls = [
+            _make_control_element("INITIAL TIME", 0.0),
+            _make_control_element("FINAL TIME", 1.0),
+            _make_control_element("TIME STEP", 1.0),
+            _make_control_element("SAVEPER", 1.0),
+        ]
+        section = _make_section(
+            elements=[values, target] + controls,
+            subscripts=[layers, sub], path=tmp_path / "m.mdl")
+        model = AbstractModel(original_path=tmp_path / "m.mdl", sections=(section,))
+        return JuliaModelBuilder(model).build_model().read_text()
+
+    def test_contiguous_subrange_is_an_offset(self, tmp_path):
+        content = self._build(tmp_path, ["L2", "L3", "L4"])
+        assert "[sub_values[_i0] ~ value_per_layer[_i0 + 1] for _i0 in 1:N_SUB]..." in content
+
+    def test_subrange_at_the_start_needs_no_offset(self, tmp_path):
+        content = self._build(tmp_path, ["L1", "L2", "L3"])
+        assert "[sub_values[_i0] ~ value_per_layer[_i0] for _i0 in 1:N_SUB]..." in content
+
+    def test_scattered_subrange_uses_a_position_table(self, tmp_path):
+        content = self._build(tmp_path, ["L1", "L3"])
+        assert "[sub_values[_i0] ~ value_per_layer[(1, 3)[_i0]] for _i0 in 1:N_SUB]..." in content
+
+
+class TestSubscriptsAsValues:
+    """A dimension or element used as a value is its position in the main
+    range (the largest range containing it), as in Python PySD: so
+    IF THEN ELSE(dim1 = dim3, 1, 0) compares elements also when dim3 orders
+    them differently (test-models subscript_logicals), and subdim1 values
+    count within dim (subscript_definition)."""
+
+    def _visitor(self, ranges):
+        return JuliaASTVisitor(
+            JuliaNamespaceManager(), InlineLookupRegistry(), set(),
+            active_subs={name: f"_i{k}" for k, name in enumerate(ranges)},
+            subs_elems=dict(ranges))
+
+    def test_reordered_range_is_mapped(self):
+        v = self._visitor({"dim1": ["A", "B", "C"], "dim3": ["A", "C", "B"]})
+        node = LogicStructure(["="], [ReferenceStructure("dim1"), ReferenceStructure("dim3")])
+        assert v.visit(node) == "(_i0 == (1, 3, 2)[_i1])"
+
+    def test_subrange_on_the_left(self):
+        v = self._visitor({"subA": ["B", "A"], "dimA": ["A", "B", "C"]})
+        node = LogicStructure(["<>"], [ReferenceStructure("subA"), ReferenceStructure("dimA")])
+        assert v.visit(node) == "((2, 1)[_i0] != _i1)"
+
+    def test_same_order_is_unchanged(self):
+        v = self._visitor({"dim1": ["A", "B"], "dim2": ["A", "B"]})
+        node = LogicStructure(["="], [ReferenceStructure("dim1"), ReferenceStructure("dim2")])
+        assert v.visit(node) == "(_i0 == _i1)"
+
+    def test_element_label_is_its_main_range_position(self):
+        v = self._visitor({"dim1": ["A", "B", "C"], "dim3": ["A", "C", "B"]})
+        node = LogicStructure(["="], [ReferenceStructure("dim3"), ReferenceStructure("B")])
+        assert v.visit(node) == "((1, 3, 2)[_i1] == 2)"
+
+    def test_contiguous_subrange_is_offset_in_its_main_range(self):
+        v = self._visitor({"subdim1": ["ab1", "ab2"], "dim": ["A", "ab1", "ab2", "B"]})
+        assert v.visit(ReferenceStructure("subdim1")) == "(_i0 + 1)"
+
+
+class TestExpandSubscriptRanges:
+    """dim: A, subdim1, B, subdim2, C (test-models subscript_definition)."""
+
+    def _model(self, tmp_path, ranges):
+        section = _make_section(elements=[], subscripts=ranges, path=tmp_path / "m.mdl")
+        return AbstractModel(original_path=tmp_path / "m.mdl", sections=(section,))
+
+    def _ranges(self, model):
+        return {sr.name: sr.subscripts for sr in model.sections[0].subscripts}
+
+    def test_nested_ranges_are_expanded(self, tmp_path):
+        model = self._model(tmp_path, [
+            _make_subscript_range("dim", ["A", "sub1", "B", "sub2", "C"]),
+            _make_subscript_range("sub1", ["x1", "x2"]),
+            _make_subscript_range("sub2", ["y1", "subsub", "y2"]),
+            _make_subscript_range("subsub", ["z1", "z2"]),
+        ])
+        ranges = self._ranges(expand_subscript_ranges(model))
+        assert ranges["dim"] == ["A", "x1", "x2", "B", "y1", "z1", "z2", "y2", "C"]
+        assert ranges["sub2"] == ["y1", "z1", "z2", "y2"]
+        assert ranges["sub1"] == ["x1", "x2"]
+
+    def test_copy_definition_takes_the_elements(self, tmp_path):
+        model = self._model(tmp_path, [
+            _make_subscript_range("sub2", ["y1", "y2"]),
+            _make_subscript_range("sub2 copy", ["sub2"]),
+            AbstractSubscriptRange(name="alias", subscripts="sub2", mapping=[]),
+        ])
+        ranges = self._ranges(expand_subscript_ranges(model))
+        assert ranges["sub2 copy"] == ["y1", "y2"]
+        assert ranges["alias"] == "sub2"            # aliases are left to the builder
+
+    def test_builder_sizes_the_expanded_range(self, tmp_path):
+        ranges = [
+            _make_subscript_range("dim", ["A", "sub1", "B"]),
+            _make_subscript_range("sub1", ["x1", "x2"]),
+        ]
+        elem = AbstractElement(name="dim values", components=[
+            AbstractComponent(subscripts=(["dim"], []), ast=ReferenceStructure("dim"))])
+        controls = [
+            _make_control_element("INITIAL TIME", 0.0),
+            _make_control_element("FINAL TIME", 1.0),
+            _make_control_element("TIME STEP", 1.0),
+            _make_control_element("SAVEPER", 1.0),
+        ]
+        section = _make_section(elements=[elem] + controls, subscripts=ranges, path=tmp_path / "m.mdl")
+        model = AbstractModel(original_path=tmp_path / "m.mdl", sections=(section,))
+        content = JuliaModelBuilder(model).build_model().read_text()
+        assert "const N_DIM = 4" in content
+
+
+class TestExcept2DCells:
+    """x[dim1, dim2] :EXCEPT: [sub, d1], [sub, d3] = Time; x[sub, d1] = y[sub]
+    (test-models except_multiple): EXCEPT removes single cells, not whole rows,
+    and y[sub] is read with the row index."""
+
+    def test_except_removes_cells_and_subrange_reads_rows(self, tmp_path):
+        dim1 = _make_subscript_range("dim1", ["s1", "s2", "s3"])
+        sub = _make_subscript_range("sub", ["s1", "s2"])
+        dim2 = _make_subscript_range("dim2", ["d1", "d2", "d3"])
+        y = AbstractElement(name="y", components=[
+            AbstractComponent(subscripts=(["dim1"], []), ast=ReferenceStructure("dim1"))])
+        x = AbstractElement(name="x", components=[
+            AbstractComponent(subscripts=(["dim1", "dim2"], [["sub", "d1"], ["sub", "d3"]]),
+                              ast=ReferenceStructure("time")),
+            AbstractComponent(subscripts=(["sub", "d1"], []), ast=ReferenceStructure(
+                "y", SubscriptsReferenceStructure(("sub",)))),
+            AbstractComponent(subscripts=(["sub", "d3"], []), ast=2.0),
+        ])
+        controls = [
+            _make_control_element("INITIAL TIME", 0.0),
+            _make_control_element("FINAL TIME", 1.0),
+            _make_control_element("TIME STEP", 1.0),
+            _make_control_element("SAVEPER", 1.0),
+        ]
+        section = _make_section(elements=[y, x] + controls,
+                                subscripts=[dim1, sub, dim2], path=tmp_path / "m.mdl")
+        model = AbstractModel(original_path=tmp_path / "m.mdl", sections=(section,))
+        content = JuliaModelBuilder(model).build_model().read_text()
+        assert "[x[_i0, _i1] ~ t for _i0 in [1, 2], _i1 in [2]]..." in content
+        assert "[x[_i0, _i1] ~ t for _i0 in [3], _i1 in 1:N_DIM2]..." in content
+        assert "[x[_i0, _i1] ~ y[_i0] for _i0 in [1, 2], _i1 in [1]]..." in content
+
+
+class TestCellBlocks:
+    """Exact rectangular cover of the cells an EXCEPT definition leaves."""
+
+    def test_full_product_is_one_block(self):
+        cells = {(i, j) for i in (1, 2) for j in (1, 2, 3)}
+        assert _cell_blocks(cells) == [([1, 2], [1, 2, 3])]
+
+    def test_single_cells_removed(self):
+        cells = {(i, j) for i in (1, 2, 3) for j in (1, 2, 3)} - {(1, 1), (2, 1)}
+        blocks = _cell_blocks(cells)
+        covered = {(i, j) for rows, cols in blocks for i in rows for j in cols}
+        assert covered == cells
+        assert sorted(blocks) == [([1, 2], [2, 3]), ([3], [1, 2, 3])]
+
+    def test_three_dimensions(self):
+        cells = {(i, j, k) for i in (1, 2) for j in (1, 2) for k in (1, 2)} - {(2, 2, 2)}
+        blocks = _cell_blocks(cells)
+        covered = {c for b in blocks for c in itertools.product(*b)}
+        assert covered == cells
+
+    def test_loop_over_parent_reads_subrange_variable(self):
+        v = JuliaASTVisitor(
+            JuliaNamespaceManager(), InlineLookupRegistry(), set(),
+            active_subs={"SEC ALL": "_i1"},
+            subs_elems={"SEC ALL": ["X", "Y", "W", "Z"], "SEC A": ["X", "Z"]},
+            var_dims={"origin": ["SEC A"]})
+        assert v._index_in_var_dim("_i1", "SEC ALL", ["SEC A"], 0) == "(1, 0, 0, 2)[_i1]"
+
+
+# ===========================================================================
+# Translating small models
+# ===========================================================================
+
+def _translate_mdl(tmp_path, text, name="m.mdl", **kwargs):
+    import warnings
+    from pysd import translate_to_julia
+    path = tmp_path / name
+    path.write_text("{UTF-8}\n" + text + """
+FINAL TIME  = 10
+	~	Month
+	~		|
+
+INITIAL TIME  = 0
+	~	Month
+	~		|
+
+SAVEPER  = 1
+	~	Month
+	~		|
+
+TIME STEP  = 0.5
+	~	Month
+	~		|
+""")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        return translate_to_julia(path, **kwargs, backend="mtk").read_text()
+
+
+def _block(content, start, end="\nend\n"):
+    """The text of content from start to the first end after it."""
+    text = content[content.index(start):]
+    return text[:text.index(end) + len(end)]
+
+
+class TestSumOverSubscriptedData:
+    """SUM(data[dim!]) over a subscripted GET DATA calls the data,
+    data(i, t), instead of indexing an array (of zeros)."""
+
+    def test_sum_calls_the_data(self, tmp_path):
+        content = _translate_mdl(tmp_path, """
+region:
+	north, south
+	~
+	~		|
+
+regional[region]=
+	GET DIRECT DATA('inputs.xlsx', 'base', '4', 'B7')
+	~
+	~		|
+
+regional total=
+	SUM(regional[region!])
+	~
+	~		|
+""")
+        assert "regional_total ~ pysd_sum(regional(_ii0, t) for _ii0 in 1:N_REGION)" in content
+        assert "regional = pysd_safe(fill(NaN" not in content
+
+
+# ===========================================================================
+# Edge cases of the ODE layout and the helpers of this branch
+# ===========================================================================
+
+class TestEdgeCases:
+    """The less common paths: errors, unusual layouts and fallbacks."""
+
+    @staticmethod
+    def _sb_with_ranges():
+        from types import SimpleNamespace
+        sb = _section_builder_from_elements([])
+        sb._subs_elems = {"dim": ["a", "b", "c"], "sub": ["b", "c"], "other": ["x", "y"]}
+        sb._elem_to_range = {"a": "dim", "b": "dim", "c": "dim", "x": "other", "y": "other"}
+        part = lambda *subs: SimpleNamespace(subscripts=(list(subs), []))
+        return sb, part
+
+    # ---- expressions -------------------------------------------------------
+
+    def test_power_of_a_negative_number_in_a_chain(self):
+        v, *_ = _visitor_with_namespace(["a"])
+        node = ArithmeticStructure(operators=["^", "+"], arguments=(-2, 2, 1))
+        assert v.visit(node) == "((-pysd_power(2.0, 2.0)) + 1.0)"
+        node = ArithmeticStructure(operators=["^", "*"], arguments=(ReferenceStructure("a"), 2, 3))
+        assert v.visit(node) == "(pysd_power(a, 2.0) * 3.0)"
+
+    def test_range_name_through_an_alias(self):
+        v, *_ = _visitor_with_namespace([])
+        v.subs_elems = {"dim": ["a", "b"], "dim1": ["a", "b"]}
+        v.active_subs = {"dim": "_i0"}
+        v._clean_active_subs = {"dim": "_i0"}
+        v.sub_aliases = {"dim1": "dim"}
+        assert v.visit(ReferenceStructure("dim1")) == "_i0"
+
+    def test_position_of_a_subrange_element_in_its_main_range(self):
+        v, *_ = _visitor_with_namespace([])
+        v.subs_elems = {"dim": ["a", "b", "c"], "sub": ["b", "c"]}
+        v._elem_index = {"a": {"dim": 1}, "b": {"dim": 2, "sub": 1}, "c": {"dim": 3, "sub": 2}}
+        assert v._main_position("sub", "1") == "2"       # b, second in dim
+        assert v._main_position("sub", "9") == "9"       # out of the range: as it is
+
+    # ---- builder helpers -----------------------------------------------------
+
+    def test_values_at_the_initial_time_that_cannot_be_computed(self):
+        sb = _section_builder_from_elements([])
+        unknown = CallStructure(ReferenceStructure("exp"), (ReferenceStructure("nothing here"),))
+        assert sb._eval_ast_at_t0(unknown) is None
+        negative = CallStructure(ReferenceStructure("ln"), (-1.0,))
+        assert sb._eval_ast_at_t0(negative) is None
+
+    def test_data_parts_need_one_range(self):
+        sb, part = self._sb_with_ranges()
+        # elements of the variable's range, in any order: by position
+        sb._var_dims["x"] = ["dim"]
+        assert sb._place_data_parts_1d("x", [part("c"), part("a")], ["fc", "fa"]) == \
+            ["fa", "[_ -> NaN]", "fc"]
+        # elements of two ranges: not one range
+        assert sb._place_data_parts_1d("z", [part("a"), part("x")], ["fa", "fx"]) is None
+
+    def test_keyed_dispatch_shapes(self):
+        sb, part = self._sb_with_ranges()
+        # one element of dim fixed, a range of other: keyed by the dim element
+        assert sb._keyed_dispatch("v", [part("a", "other"), part("b", "other")]) == \
+            ([(1,), (2,)], 2, 1)
+        # an element that is not of the variable's range
+        sb._var_dims["w"] = ["dim", "other"]
+        assert sb._keyed_dispatch("w", [part("a", "other"), part("x", "other")]) is None
+        # the same element twice
+        assert sb._keyed_dispatch("v", [part("a", "other"), part("a", "other")]) is None
+
+    def test_constants_in_parts_need_two_parts(self):
+        elem = _make_element("one part", 1.0)
+        sb = _section_builder_from_elements([])
+        assert sb._placed_constants_1d(elem) is None
+
+    # ---- initial values --------------------------------------------------
+
+    def test_loop_over_a_list_of_names(self):
+        sb = _section_builder_from_elements([])
+        block = sb._equations_block(["[x[_i0] ~ 1.0 for _i0 in [a, b]]..."])
+        assert "[x[_i0] ~ 1.0 for _i0 in [a, b]]..." in block
+
+    def test_mtk_pipeline_initial_value_with_a_constant(self):
+        """MTK: all stages of a pipeline cell start at its initial value,
+        with the parameters written as their values."""
+        sb = _section_builder_from_elements([])
+        sb.param_decls = ["@parameters start = 4.0"]
+        sb.u0_entries = ["_df_pipe_x[1:2, 1] => start * 2", "level => 1.0"]
+        assert sb._u0_block() == (
+            "u0 = [\n    _df_pipe_x[1, 1] => 4.0 * 2,\n    _df_pipe_x[2, 1] => 4.0 * 2,\n"
+            "    level => 1.0,\n]\n")
+
+    def test_allocate_available_profiles(self, tmp_path):
+        content = _translate_mdl(tmp_path, """
+branch:
+	b1, b2
+	~
+	~		|
+
+ptype:
+	pprofile, ppriority, pwidth, pextra
+	~
+	~		|
+
+request[branch]=
+	3, 4
+	~
+	~		|
+
+pp[branch, ptype]=
+	1, 1, 1, 0; 1, 2, 1, 0;
+	~
+	~		|
+
+flat profile=
+	1
+	~
+	~		|
+
+avail=
+	5
+	~
+	~		|
+
+by profile[branch]=
+	ALLOCATE AVAILABLE(request[branch], pp[branch, pprofile], avail)
+	~
+	~		|
+
+whole range[branch]=
+	ALLOCATE AVAILABLE(request[branch], pp[branch, ptype], avail)
+	~
+	~		|
+
+one profile[branch]=
+	ALLOCATE AVAILABLE(request[branch] * 1, flat profile, avail)
+	~
+	~		|
+""")
+        # the profile's dimension is the range of its first element, or the
+        # range itself
+        assert content.count("[pp[_v, _p] for _v in 1:N_BRANCH, _p in 1:4]") == 2
+        # a profile without subscripts, a request that is an expression
+        assert ("_allocate_available([(request[_v] * 1.0) for _v in 1:N_BRANCH], "
+                "flat_profile, avail, _i0)") in content
+
+
+class TestMappedSubrangeOfALargerRange:
+    """x[sectors, sectors1] = m[sec_map_1, secb_map_0], where sec_map_0 is
+    (sec3-sec4) -> sectors, a subrange of m's own range: the block of m at
+    the subranges' positions."""
+
+    def test_block_of_a_larger_matrix(self, tmp_path):
+        content = _translate_mdl(tmp_path, """
+sectors:
+	s1, s2
+	~
+	~		|
+
+sectors1:
+	t1, t2
+	~
+	~		|
+
+all sec:
+	sec1, sec2, sec3, sec4
+	~
+	~		|
+
+all secb:
+	secb1, secb2, secb3, secb4
+	~
+	~		|
+
+sec_map_1:
+	(sec1-sec2) -> sectors
+	~
+	~		|
+
+secb_map_0:
+	(secb3-secb4) -> sectors1
+	~
+	~		|
+
+m[all sec, all secb]=
+	1, 2, 3, 4; 5, 6, 7, 8; 9, 10, 11, 12; 13, 14, 15, 16;
+	~
+	~		|
+
+block[sectors, sectors1]=
+	m[sec_map_1, secb_map_0] * 1
+	~
+	~		|
+""")
+        assert "m[_i0, _i1 + 2]" in content, content
+
+
+def _translate_controls(tmp_path, text, backend, time_step="1"):
+    """The translation of a model with the given TIME STEP (a number or a
+    variable's name)."""
+    import warnings
+    from pysd import translate_to_julia
+    path = tmp_path / f"m_{backend}.mdl"
+    path.write_text("{UTF-8}\n" + text + f"""
+FINAL TIME = 10 ~ Month ~ |
+INITIAL TIME = 0 ~ Month ~ |
+SAVEPER = 1 ~ Month ~ |
+TIME STEP = {time_step} ~ Month ~ |
+""")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        return translate_to_julia(path, backend=backend).read_text()
+
+
+class TestMtkModels:
+    """What the MTK backend writes for time settings that change during the
+    run, ACTIVE INITIAL, fixed delays and ALLOCATE."""
+
+    STEP = "step= 1 / (1 + Time / 10) ~ ~ |\n"
+
+    def test_changing_time_step_is_a_variable_of_the_system(self, tmp_path):
+        content = _translate_controls(
+            tmp_path, "stock= INTEG(1, 0) ~ ~ |\n" + self.STEP, "mtk", time_step="step")
+        assert "@variables initial_time(t) final_time(t) time_step(t) saveper(t)" in content
+        assert "time_step ~ step," in content
+        assert "final_time ~ 10.0," in content
+        # stepped by an integrator, with the time step of each step
+        assert "h = integ[time_step]" in content
+        assert "set_proposed_dt!(integ, h)" in content
+        assert "tspan = (_initial_time, prob[final_time])" in content
+
+    def test_changing_time_step_without_stocks(self, tmp_path):
+        content = _translate_controls(
+            tmp_path, "x= Time * 2 ~ ~ |\n" + self.STEP, "mtk", time_step="step")
+        # its save times, from the settings, then solved at them
+        assert "sys, [time_step, saveper, final_time])" in content
+        assert "function _run_without_stocks(solver)" in content
+
+    def test_changing_time_step_with_switches_on_the_time(self, tmp_path):
+        with pytest.raises(ValueError, match="TIME STEP, which changes during the run"):
+            _translate_controls(
+                tmp_path, "x= IF THEN ELSE(Time < 5, 1, 0.5) ~ ~ |\n" + self.STEP,
+                "mtk", time_step="step")
+
+    def test_stock_starts_at_the_initial_value_of_an_active_initial(self, tmp_path):
+        content = _translate_controls(tmp_path, """
+y= Time + 3 ~ ~ |
+x= ACTIVE INITIAL(y * 2, 5) ~ ~ |
+stock= INTEG(1, x) ~ ~ |
+""", "mtk")
+        assert "x ~ pysd_active_initial((y * 2.0), 5.0)" in content
+        assert "stock => (5.0)" in content
+
+    def test_fixed_delay_computed_at_the_first_tick(self, tmp_path):
+        """Its initial value (here its input) is frozen at the first tick, so
+        the delay itself is computed there, besides its input."""
+        content = _translate_controls(tmp_path, """
+inflow= Time + 2 ~ ~ |
+delayed= DELAY FIXED(inflow, 3, inflow) ~ ~ |
+""", "mtk")
+        assert "_ticked = ModelingToolkit.SymbolicIndexingInterface.observed(sys, [_df_in_delayed])" in content
+        assert "_initials = ModelingToolkit.SymbolicIndexingInterface.observed(sys, [delayed])" in content
+        assert "pysd_at_first_tick(() -> _initials(u, p, t), _ticks)" in content
+
+    def test_fixed_delay_with_a_number_as_initial_value_not_computed_at_ticks(self, tmp_path):
+        content = _translate_controls(tmp_path, """
+inflow= Time + 2 ~ ~ |
+delayed= DELAY FIXED(inflow, 3, 5) ~ ~ |
+""", "mtk")
+        assert "_initials" not in content
+        assert "pysd_at_first_tick" not in content
+
+    def test_allocate_by_priority_is_registered_one_element_at_a_time(self, tmp_path):
+        content = _translate_controls(tmp_path, """
+r: r1, r2 ~ ~ |
+req[r]= 3, 4 ~ ~ |
+prio[r]= 1, 2 ~ ~ |
+supply= Time ~ ~ |
+alloc[r]= ALLOCATE BY PRIORITY(req[r], prio[r], ELMCOUNT(r), 1, supply) ~ ~ |
+""", "mtk")
+        assert ("@register_symbolic _allocate_by_priority(request::AbstractVector, "
+                "priority::AbstractVector, width::Real, supply::Real, i::Integer)") in content
+        assert "_allocate_by_priority([req[_v] for _v in 1:N_R], [prio[_v] for _v in 1:N_R], 1.0, supply, _i0)" in content
+
+
+class TestPartialDefinitions:
+    """Variables defined in parts, of which some are GET DATA or GET
+    CONSTANTS, or that leave elements undefined (ODE and MTK)."""
+
+    MIXED = """
+r: a, b, c ~ ~ |
+k: k1, k2 ~ ~ |
+md[a, k]:= GET DIRECT DATA('in.xlsx', 'S', 'time', 'B2') ~~|
+md[b, k1]= 5 ~~|
+md[b, k2]:= GET DIRECT DATA('in.xlsx', 'S', 'time', 'C2') ~~|
+md[c, k]= 7 ~ ~ |
+out[r, k]= md[r, k] ~ ~ |
+"""
+
+    def test_data_parts_read_into_functions_of_their_own(self, tmp_path):
+        content = _translate_controls(tmp_path, self.MIXED, "mtk")
+        assert ('const _md_data_0_fns = pysd_xlsx_build_lookup_dispatch('
+                'joinpath(@__DIR__, "in.xlsx"), "S", "time", "B2"; n=2)') in content
+        assert "_md_data_0(i, x) = _md_data_0_fns[i](x)" in content
+        assert "_md_data_2(x) = _md_data_2_fns[1](x)" in content
+        # the variable is an array built in parts, read as an array
+        assert "[md[_i0, _i1] ~ _md_data_0(_i1, t) for _i0 in [1], _i1 in 1:N_K]..." in content
+        assert "[md[_i0, _i1] ~ 5.0 for _i0 in [2], _i1 in [1]]..." in content
+        assert "[md[_i0, _i1] ~ _md_data_2(t) for _i0 in [2], _i1 in [2]]..." in content
+        assert "out[_i0, _i1] ~ md[_i0, _i1]" in content
+
+    def test_data_part_over_a_subrange_is_left_to_get_data(self, tmp_path):
+        content = _translate_controls(tmp_path, """
+r: a, b, c ~ ~ |
+sub: a, b ~ ~ |
+md[sub]:= GET DIRECT DATA('in.xlsx', 'S', 'time', 'B2') ~~|
+md[c]= 7 ~ ~ |
+""", "mtk")
+        assert "_md_data_" not in content
+
+    def test_constants_of_some_elements_at_their_positions(self, tmp_path):
+        """Defined in any order, each part at its element's position; the
+        elements with no definition are NaN, as Python PySD."""
+        content = _translate_controls(tmp_path, """
+r: a, b, c ~ ~ |
+pc[c]= GET DIRECT CONSTANTS('in.xlsx', 'S', 'B2') ~~|
+pc[a]= GET DIRECT CONSTANTS('in.xlsx', 'S', 'D3') ~ ~ |
+""", "mtk")
+        assert "let _v = fill(NaN, 3)" in content
+        assert '_v[[3]] .= pysd_xlsx_read_constant(joinpath(@__DIR__, "in.xlsx"), "S", "B2")' in content
+        assert '_v[[1]] .= pysd_xlsx_read_constant(joinpath(@__DIR__, "in.xlsx"), "S", "D3")' in content
+
+
+class TestMtkModelsMore:
+    """MTK: ALLOCATE AVAILABLE, DATA variables from .tab files and chained
+    ACTIVE INITIALs."""
+
+    def test_allocate_available_is_registered_one_element_at_a_time(self, tmp_path):
+        content = _translate_controls(tmp_path, """
+r: r1, r2 ~ ~ |
+p: ptype, ppriority, pwidth, pextra ~ ~ |
+req[r]= 3, 4 ~ ~ |
+pp[r, p]= 1, 5, 1, 0; 1, 3, 1, 0; ~ ~ |
+supply= Time ~ ~ |
+alloc[r]= ALLOCATE AVAILABLE(req[r], pp[r, ptype], supply) ~ ~ |
+""", "mtk")
+        assert ("@register_symbolic _allocate_available(request::AbstractVector, "
+                "pp::AbstractMatrix, avail::Real, i::Integer)") in content
+        assert "_allocate_available([req[_v] for _v in 1:N_R]," in content
+
+    def test_tab_data_declared_and_registered(self, tmp_path):
+        """A DATA variable read from .tab files: declared, and its value read
+        while the system runs, not once while it is built."""
+        content = _translate_controls(tmp_path, """
+r: r1, r2 ~ ~ |
+scalar data:INTERPOLATE: ~ ~ |
+array data[r]:HOLD BACKWARD: ~ ~ |
+out[r]= scalar data + array data[r] ~ ~ |
+""", "mtk")
+        assert "@variables scalar_data(t)" in content
+        assert "@variables array_data(t)[1:2]" in content
+        assert "[array_data[_i] ~ _tab_val(\"array_data_$(_i)\", t) for _i in 1:2]..." in content
+        assert "@register_symbolic _tab_val(key::String, t::Real)" in content
+
+    def test_stock_starts_from_chained_active_initials(self, tmp_path):
+        content = _translate_controls(tmp_path, """
+y= Time + 3 ~ ~ |
+x= ACTIVE INITIAL(y * 2, 5) ~ ~ |
+z= ACTIVE INITIAL(x + y, x * 2) ~ ~ |
+stock= INTEG(1, z) ~ ~ |
+""", "mtk")
+        assert "stock => (((5.0) * 2.0))" in content
+
+
+class TestConstantsInPartsJson:
+    """GET DIRECT CONSTANTS in parts with the JSON data format: read when
+    translated, each value at its elements."""
+
+    def test_read_when_translated(self, tmp_path, mocker):
+        import xarray as xr
+        # each part reads its own cells: b (B2) is 9, a (D3) is 7
+        cells = {"B2": ("b", 9.0), "D3": ("a", 7.0)}
+
+        def ext_constant(file_name, tab, cell, coords, **kw):
+            ext = mocker.MagicMock()
+            e, v = cells[cell]
+            ext.data = xr.DataArray([v], coords={"r": [e]}, dims=["r"])
+            return ext
+        mocker.patch("pysd.py_backend.external.ExtConstant", side_effect=ext_constant)
+        sr = _make_subscript_range("r", ["a", "b"])
+        comps = [AbstractComponent(subscripts=[[e], []],
+                                   ast=GetConstantsStructure(file="d.xlsx", tab="S", cell=c))
+                 for e, c in (("b", "B2"), ("a", "D3"))]
+        elem = AbstractElement(name="PC", components=comps)
+        sb = JuliaSectionBuilder(_make_section([elem], subscripts=[sr], path=tmp_path / "m.mdl"),
+                                 data_format="json")
+        sb.build_section()
+        # each value at its element, stored in the JSON and read from it
+        assert sb._json_data["constants"]["pc"]["values"] == [7.0, 9.0]
+        assert sb._json_data["constants"]["pc"]["shape"] == [2]
+        assert ('const pc = reshape(_json_floats(_model_data["constants"]["pc"]["values"]), 2)'
+                in sb.ext_const_decls), sb.ext_const_decls
+
+    def test_subrange_values_in_its_order(self, tmp_path, mocker):
+        """A part over a subrange whose elements are in another order than
+        the parent's (sub: t3, t1): each value goes to its element."""
+        import xarray as xr
+
+        def ext_constant(file_name, tab, cell, coords, **kw):
+            ext = mocker.MagicMock()
+            if cell == "SUB":
+                ext.data = xr.DataArray([3.0, 1.0], coords={"d": ["t3", "t1"]}, dims=["d"])
+            else:
+                ext.data = xr.DataArray([2.0], coords={"d": ["t2"]}, dims=["d"])
+            return ext
+        mocker.patch("pysd.py_backend.external.ExtConstant", side_effect=ext_constant)
+        subs = [_make_subscript_range("d", ["t1", "t2", "t3"]),
+                _make_subscript_range("sub", ["t3", "t1"])]
+        comps = [AbstractComponent(subscripts=[["t2"], []],
+                                   ast=GetConstantsStructure(file="d.xlsx", tab="S", cell="T2")),
+                 AbstractComponent(subscripts=[["sub"], []],
+                                   ast=GetConstantsStructure(file="d.xlsx", tab="S", cell="SUB"))]
+        elem = AbstractElement(name="V", components=comps)
+        sb = JuliaSectionBuilder(_make_section([elem], subscripts=subs, path=tmp_path / "m.mdl"),
+                                 data_format="json")
+        sb.build_section()
+        assert sb._json_data["constants"]["v"]["values"] == [1.0, 2.0, 3.0]
+
+    def test_mixed_data_part_read_when_translated(self, tmp_path, mocker):
+        """A GET DATA part of a variable whose other part is a number: with
+        the JSON data format, its series go to the JSON (no Excel read when
+        the model loads), one function per element."""
+        import xarray as xr
+        mock_ext = mocker.MagicMock()
+        mock_ext.data = xr.DataArray([[1.0, 10.0], [2.0, 20.0]],
+                                     coords={"time": [0.0, 1.0], "r": ["a", "b"]},
+                                     dims=["time", "r"])
+        mocker.patch("pysd.py_backend.external.ExtData", return_value=mock_ext)
+        subs = [_make_subscript_range("t", ["d", "c"]), _make_subscript_range("r", ["a", "b"])]
+        comps = [AbstractData(subscripts=[["d", "r"], []], keyword=None,
+                              ast=GetDataStructure(file="d.xlsx", tab="S",
+                                                   time_row_or_col="4", cell="C5")),
+                 AbstractComponent(subscripts=[["c", "r"], []], ast=2.0)]
+        elem = AbstractElement(name="MD", components=comps)
+        sb = JuliaSectionBuilder(_make_section([elem], subscripts=subs, path=tmp_path / "m.mdl"),
+                                 data_format="json")
+        sb.build_section()
+        assert sb._json_data["data"]["_md_data_0_2"]["values"] == [10.0, 20.0]
+        assert "const _md_data_0_fns = [_md_data_0_1, _md_data_0_2]" in sb.lookup_func_decls
+        assert not any("pysd_xlsx" in d for d in sb.lookup_const_decls)
+
+    def test_data_in_parts_read_when_translated(self, tmp_path, mocker):
+        """GET DIRECT DATA in parts with the JSON data format: the series read
+        when translated, each part at its element."""
+        import xarray as xr
+        mock_ext = mocker.MagicMock()
+        mock_ext.data = xr.DataArray([[1.0, 10.0], [2.0, 20.0]],
+                                     coords={"time": [0.0, 1.0], "r": ["a", "b"]},
+                                     dims=["time", "r"])
+        mocker.patch("pysd.py_backend.external.ExtData", return_value=mock_ext)
+        sr = _make_subscript_range("r", ["a", "b"])
+        comps = [AbstractData(subscripts=[[e], []], keyword="interpolate",
+                              ast=GetDataStructure(file="d.xlsx", tab="S",
+                                                   time_row_or_col="time", cell=c))
+                 for e, c in (("a", "B2"), ("b", "C2"))]
+        elem = AbstractElement(name="PD", components=comps)
+        sb = JuliaSectionBuilder(_make_section([elem], subscripts=[sr], path=tmp_path / "m.mdl"),
+                                 data_format="json")
+        sb.build_section()
+        assert [c.args[-1] for c in mock_ext.add.call_args_list] == [{"r": ["b"]}]
+        # a series per element
+        assert sb._json_data["data"]["pd_1"]["values"] == [1.0, 2.0]
+        assert sb._json_data["data"]["pd_2"]["values"] == [10.0, 20.0]
+        # the function table, after the functions it lists
+        assert sb.lookup_func_decls.index("const pd_fns = [pd_1, pd_2]") > sb.lookup_func_decls.index("pd_2(x) = pd_2_itp(x)")
