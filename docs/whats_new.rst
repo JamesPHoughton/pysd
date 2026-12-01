@@ -1,7 +1,7 @@
 What's New
 ==========
 
-v3.15.0 (unreleased)
+v3.15.0 (2026/12/01)
 --------------------
 New Features
 ~~~~~~~~~~~~
@@ -69,6 +69,10 @@ Deprecations
 Bug fixes
 ~~~~~~~~~
 - Fix setting parmas with dimensions (:issue:`484`). (`@enekomartinmartinez <https://github.com/enekomartinmartinez>`_)
+- Fix ``Model.state`` / ``Model.ddt()`` failing with "could not broadcast" when
+  stock states share their leading dimensions but differ after that, e.g. a
+  ``(3, 2)`` stock next to a 3D stock defined element by element on its last
+  dimension (:issue:`497`). (`@rogersamso <https://github.com/rogersamso>`_)
 - No deprecation warnings with pandas 3.1: results are indexed by time
   without ``inplace``, and spreadsheets are read with an explicit engine
   (openpyxl for ``.xlsx``/``.xlsm``, as before; calamine for ``.xls`` when
