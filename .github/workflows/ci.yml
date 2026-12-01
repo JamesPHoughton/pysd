@@ -14,7 +14,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        # ubuntu-latest (Ubuntu 26.04) has no Python 3.9 build: 24.04 has
+        os: [ubuntu-24.04, windows-latest]
         python-version: ['3.9', '3.12']
 
     steps:
@@ -34,17 +35,149 @@ jobs:
       - name: Test
         run: |
           pytest tests/ -n 2
-        if: ${{ matrix.python-version != 3.9 || matrix.os != 'ubuntu-latest' }}
+        if: ${{ matrix.python-version != 3.9 || matrix.os != 'ubuntu-24.04' }}
       - name: Test and coverage
         run: |
           pytest tests/ --cov=pysd -n 2
           coverage xml
-        if: ${{ matrix.python-version == 3.9 && matrix.os == 'ubuntu-latest' }}
+        if: ${{ matrix.python-version == 3.9 && matrix.os == 'ubuntu-24.04' }}
       - name: Coveralls
         uses: coverallsapp/github-action@v2
         with:
           file: coverage.xml
-        if: ${{ matrix.python-version == 3.9 && matrix.os == 'ubuntu-latest' }}
+          flag-name: python
+          parallel: true
+        if: ${{ matrix.python-version == 3.9 && matrix.os == 'ubuntu-24.04' }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # Julia builder, MTK backend: a representative subset of the Python-pathway
+  # test models, translated, run and compared with their reference output
+  # (tests/pytest_builders/pytest_julia_reference.py; all of them:
+  # julia-mtk-full.yml).  Its coverage is merged with the Python job's, so
+  # code reached only through Julia counts too.
+  julia:
+    name: Julia builder, MTK backend (reference models)
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write  # lets julia-actions/cache delete old caches
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+      - name: Set up Julia
+        uses: julia-actions/setup-julia@v3
+        with:
+          # 1.12: on 1.13, ModelingToolkit 10 resolves OrdinaryDiffEq 6.x, whose
+          # install fails ("Unknown package: OrdinaryDiffEqDefault")
+          version: '1.12'
+      - name: Cache Julia depot
+        uses: julia-actions/cache@v3
+      - name: Install Julia packages
+        run: |
+          julia --startup-file=no -e '
+            using Pkg
+            Pkg.activate("pysd_ci", shared=true)
+            Pkg.develop(PackageSpec(path="pysd/builders/julia/PySD.jl"))
+            Pkg.add(["OrdinaryDiffEq", "OrdinaryDiffEqLowOrderRK", "ModelingToolkit",
+                     "Symbolics", "DataInterpolations", "NCDatasets", "JSON3"])
+            Pkg.precompile()
+          '
+      - name: Install Python dependencies
+        run: |
+          pip install -U pip wheel
+          pip install --prefer-binary -r tests/requirements.txt
+          pip install --prefer-binary -e .
+      - name: Test and coverage
+        env:
+          JULIA_PROJECT: "@pysd_ci"
+          PYSD_JULIA_REQUIRED: "1"
+          PYSD_JULIA_BACKENDS: mtk
+          PYSD_JULIA_MTK: subset  # full MTK set: julia-mtk-full.yml
+        run: |
+          pytest tests/pytest_builders/pytest_julia_reference.py \
+                 tests/pytest_builders/pytest_julia_ticks.py --cov=pysd
+          coverage xml
+      - name: Coveralls
+        uses: coverallsapp/github-action@v2
+        with:
+          file: coverage.xml
+          flag-name: julia
+          parallel: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # The DSL backend (backend="dsl"): every test model, translated to PySD.jl's
+  # DSL, run and compared with its reference output, and the tests of what
+  # the translation writes.  A job of its own, in parallel with the others.
+  julia-dsl:
+    name: Julia builder, DSL backend (reference models)
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write  # lets julia-actions/cache delete old caches
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+      - name: Set up Julia
+        uses: julia-actions/setup-julia@v3
+        with:
+          version: '1.12'
+      - name: Cache Julia depot
+        uses: julia-actions/cache@v3
+      - name: Install Julia packages
+        run: |
+          julia --startup-file=no -e '
+            using Pkg
+            Pkg.activate("pysd_ci", shared=true)
+            Pkg.develop(PackageSpec(path="pysd/builders/julia/PySD.jl"))
+            Pkg.add(["DimensionalData", "Unitful"])
+            Pkg.precompile()
+          '
+      - name: Install Python dependencies
+        run: |
+          pip install -U pip wheel
+          pip install --prefer-binary -r tests/requirements.txt
+          pip install --prefer-binary -e .
+      - name: Test and coverage
+        env:
+          JULIA_PROJECT: "@pysd_ci"
+          PYSD_JULIA_REQUIRED: "1"
+          PYSD_JULIA_BACKENDS: dsl
+        run: |
+          pytest tests/pytest_builders/pytest_julia_reference.py \
+                 tests/pytest_builders/pytest_julia_dsl.py --cov=pysd
+          coverage xml
+      - name: Coveralls
+        uses: coverallsapp/github-action@v2
+        with:
+          file: coverage.xml
+          flag-name: julia-dsl
+          parallel: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  coverage:
+    name: Merge coverage
+    needs: [test, julia, julia-dsl]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Coveralls (finish)
+        uses: coverallsapp/github-action@v2
+        with:
+          parallel-finished: true
+          carryforward: python,julia,julia-dsl
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 

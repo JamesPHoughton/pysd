@@ -13,7 +13,9 @@ jobs:
       - name: Link Checker
         uses: lycheeverse/lychee-action@v2.9.0
         with:
-          args: ". --accept 200,403"
+          # nbviewer renders notebooks on request, and answers 202 or 503 while
+          # it does: its links are checked by hand
+          args: ". --accept 200,403 --exclude ^https://nbviewer\\.jupyter\\.org/"
           fail: true
         env:
           GITHUB_TOKEN: ${{secrets.GITHUB_TOKEN}}
