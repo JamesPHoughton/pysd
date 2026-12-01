@@ -39,10 +39,9 @@ Julia 1.10 or later. Install via `juliaup <https://github.com/JuliaLang/juliaup>
 
 Then install the ``PySD.jl`` companion library, which the translated models
 use (https://github.com/SDXorg/PySD.jl).  ``pip install pysd`` doesn't
-include it, and it isn't in Julia's General registry, so clone it from
-GitHub at the version this PySD's translated models need (0.14.0) and add the
-clone (``Pkg.add(url=...)`` can't, as PySD.jl's test models are a git
-submodule)::
+include it, and it isn't in Julia's General registry, so clone the version
+this PySD's translated models need from GitHub and add the clone
+(``Pkg.add(url=...)`` can't, as PySD.jl's test models are a git submodule)::
 
    git clone --branch v0.14.0 https://github.com/SDXorg/PySD.jl
    julia -e 'using Pkg; Pkg.develop(path="PySD.jl")'
