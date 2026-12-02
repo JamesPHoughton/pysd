@@ -43,7 +43,7 @@ include it, and it isn't in Julia's General registry, so clone the version
 this PySD's translated models need from GitHub and add the clone
 (``Pkg.add(url=...)`` can't, as PySD.jl's test models are a git submodule)::
 
-   git clone --branch v0.14.0 https://github.com/SDXorg/PySD.jl
+   git clone --branch v0.14.1 https://github.com/SDXorg/PySD.jl
    julia -e 'using Pkg; Pkg.develop(path="PySD.jl")'
 
 Working on PySD from a git checkout, use its submodule instead, which is at

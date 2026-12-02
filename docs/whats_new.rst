@@ -92,7 +92,8 @@ Internal Changes
 ~~~~~~~~~~~~~~~~
 - The ``pysd/builders/julia/PySD.jl`` submodule now points at
   https://github.com/SDXorg/PySD.jl over HTTPS, so it clones without SSH
-  keys.  Existing checkouts run ``git submodule sync``.
+  keys, at PySD.jl 0.14.1 (the same code as 0.14.0, released from
+  SDXorg).  Existing checkouts run ``git submodule sync``.
   (`@rogersamso <https://github.com/rogersamso>`_)
 - The abstract model keeps the views' names as written in the model
   (``AbstractSection.view_titles``, optional), for builders that show them.
